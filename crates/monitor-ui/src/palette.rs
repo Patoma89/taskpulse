@@ -1,0 +1,301 @@
+use std::sync::Arc;
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, BoxShadow, ClickEvent, FontFeatures, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
+    WindowBackgroundAppearance, div, hsla, point, px, rgb,
+};
+
+/// Window backdrop material selectable at runtime on Windows 11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropMode {
+    MicaAlt,
+    Acrylic,
+    Opaque,
+}
+
+impl BackdropMode {
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "acrylic" => Self::Acrylic,
+            "opaque" => Self::Opaque,
+            _ => Self::MicaAlt,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::MicaAlt => "mica",
+            Self::Acrylic => "acrylic",
+            Self::Opaque => "opaque",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::MicaAlt => Self::Acrylic,
+            Self::Acrylic => Self::Opaque,
+            Self::Opaque => Self::MicaAlt,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MicaAlt => "Mica",
+            Self::Acrylic => "Acrylic",
+            Self::Opaque => "Sólido",
+        }
+    }
+
+    pub fn to_window_appearance(self) -> WindowBackgroundAppearance {
+        match self {
+            Self::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
+            Self::Acrylic => WindowBackgroundAppearance::Blurred,
+            Self::Opaque => WindowBackgroundAppearance::Opaque,
+        }
+    }
+}
+
+/// User-selectable primary UI accent preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentPreset {
+    Cyan,
+    Blue,
+    Violet,
+    Emerald,
+    Amber,
+}
+
+impl AccentPreset {
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Cyan,
+            Self::Blue,
+            Self::Violet,
+            Self::Emerald,
+            Self::Amber,
+        ]
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "blue" => Self::Blue,
+            "violet" => Self::Violet,
+            "emerald" => Self::Emerald,
+            "amber" => Self::Amber,
+            _ => Self::Cyan,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Cyan => "cyan",
+            Self::Blue => "blue",
+            Self::Violet => "violet",
+            Self::Emerald => "emerald",
+            Self::Amber => "amber",
+        }
+    }
+
+    pub fn color(self, is_dark: bool) -> Hsla {
+        match (self, is_dark) {
+            (Self::Cyan, true) => rgb(0x38bdf8).into(),
+            (Self::Cyan, false) => rgb(0x0284c7).into(),
+            (Self::Blue, true) => rgb(0x60a5fa).into(),
+            (Self::Blue, false) => rgb(0x2563eb).into(),
+            (Self::Violet, true) => rgb(0xa78bfa).into(),
+            (Self::Violet, false) => rgb(0x7c3aed).into(),
+            (Self::Emerald, true) => rgb(0x34d399).into(),
+            (Self::Emerald, false) => rgb(0x059669).into(),
+            (Self::Amber, true) => rgb(0xfbbf24).into(),
+            (Self::Amber, false) => rgb(0xd97706).into(),
+        }
+    }
+}
+
+/// Fluent / WinUI 3 inspired neutral-graphite glass palette for RustyTasks.
+#[derive(Clone, Copy)]
+pub struct UiPalette {
+    pub is_dark: bool,
+    pub shell_bg: Hsla,
+    pub canvas_bg: Hsla,
+    pub surface: Hsla,
+    pub surface_elevated: Hsla,
+    pub surface_hover: Hsla,
+    pub surface_selected: Hsla,
+    pub border_subtle: Hsla,
+    pub border_strong: Hsla,
+    pub text_primary: Hsla,
+    pub text_secondary: Hsla,
+    pub text_muted: Hsla,
+    pub accent: Hsla,
+    pub heat_cell: Hsla,
+    pub cpu: Hsla,
+    pub memory: Hsla,
+    pub disk: Hsla,
+    pub network: Hsla,
+    pub gpu: Hsla,
+    pub success: Hsla,
+    pub warning: Hsla,
+    pub danger: Hsla,
+}
+
+impl UiPalette {
+    pub fn for_mode(is_dark: bool, backdrop: BackdropMode, accent: AccentPreset) -> Self {
+        let translucent = backdrop != BackdropMode::Opaque;
+        let shell_alpha = match backdrop {
+            BackdropMode::MicaAlt => 0.72,
+            BackdropMode::Acrylic => 0.56,
+            BackdropMode::Opaque => 1.0,
+        };
+        let canvas_alpha = if translucent { 0.86 } else { 1.0 };
+        let card_alpha = if translucent { 0.80 } else { 1.0 };
+        let elevated_alpha = if translucent { 0.88 } else { 1.0 };
+        let accent_color = accent.color(is_dark);
+
+        if is_dark {
+            Self {
+                is_dark: true,
+                shell_bg: hsla(225. / 360., 0.08, 0.09, shell_alpha),
+                canvas_bg: hsla(225. / 360., 0.07, 0.11, canvas_alpha),
+                surface: hsla(225. / 360., 0.07, 0.145, card_alpha),
+                surface_elevated: hsla(225. / 360., 0.07, 0.185, elevated_alpha),
+                surface_hover: hsla(225. / 360., 0.08, 0.22, 0.72),
+                surface_selected: accent_color.alpha(0.16),
+                border_subtle: hsla(0., 0., 1., 0.075),
+                border_strong: hsla(0., 0., 1., 0.15),
+                text_primary: rgb(0xf1f3f5).into(),
+                text_secondary: rgb(0xa6adb8).into(),
+                text_muted: rgb(0x727985).into(),
+                accent: accent_color,
+                heat_cell: hsla(28. / 360., 0.55, 0.45, 1.0),
+                cpu: rgb(0x38bdf8).into(),
+                memory: rgb(0xa78bfa).into(),
+                disk: rgb(0x34d399).into(),
+                network: rgb(0xfbbf24).into(),
+                gpu: rgb(0xf472b6).into(),
+                success: rgb(0x34d399).into(),
+                warning: rgb(0xf59e0b).into(),
+                danger: rgb(0xf87171).into(),
+            }
+        } else {
+            Self {
+                is_dark: false,
+                shell_bg: hsla(220. / 360., 0.16, 0.95, shell_alpha),
+                canvas_bg: hsla(220. / 360., 0.14, 0.97, if translucent { 0.88 } else { 1.0 }),
+                surface: hsla(0., 0., 1., if translucent { 0.90 } else { 1.0 }),
+                surface_elevated: hsla(220. / 360., 0.14, 0.93, if translucent { 0.92 } else { 1.0 }),
+                surface_hover: hsla(220. / 360., 0.16, 0.89, 0.86),
+                surface_selected: accent_color.alpha(0.12),
+                border_subtle: hsla(220. / 360., 0.14, 0.10, 0.085),
+                border_strong: hsla(220. / 360., 0.14, 0.10, 0.17),
+                text_primary: rgb(0x111827).into(),
+                text_secondary: rgb(0x4b5563).into(),
+                text_muted: rgb(0x6b7280).into(),
+                accent: accent_color,
+                heat_cell: hsla(28. / 360., 0.78, 0.50, 1.0),
+                cpu: rgb(0x0284c7).into(),
+                memory: rgb(0x7c3aed).into(),
+                disk: rgb(0x059669).into(),
+                network: rgb(0xd97706).into(),
+                gpu: rgb(0xdb2777).into(),
+                success: rgb(0x059669).into(),
+                warning: rgb(0xd97706).into(),
+                danger: rgb(0xdc2626).into(),
+            }
+        }
+    }
+}
+
+/// Subtle Fluent elevation shadow for cards and inspector surfaces.
+pub fn card_shadow(is_dark: bool) -> Vec<BoxShadow> {
+    if is_dark {
+        vec![BoxShadow {
+            color: hsla(0., 0., 0., 0.24),
+            offset: point(px(0.), px(3.)),
+            blur_radius: px(12.),
+            spread_radius: px(-2.),
+            inset: false,
+        }]
+    } else {
+        vec![BoxShadow {
+            color: hsla(220. / 360., 0.20, 0.15, 0.07),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(8.),
+            spread_radius: px(-1.),
+            inset: false,
+        }]
+    }
+}
+
+/// OpenType tabular figures (`tnum`) so live numbers never jitter horizontally.
+pub fn tabular_nums() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
+/// Computes a deterministic pleasant hue `[0.0, 1.0)` for process fallback badges.
+pub fn process_avatar_hue(name: &str) -> f32 {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    ((hash % 360) as f32) / 360.0
+}
+
+/// Returns a restrained warm cell wash for active metric cells in dense tables.
+pub fn warm_cell_bg(intensity_pct: f32, p: UiPalette) -> Option<Hsla> {
+    if intensity_pct < 0.8 {
+        return None;
+    }
+    let alpha = ((intensity_pct / 40.0).clamp(0.10, 1.0)) * if p.is_dark { 0.24 } else { 0.15 };
+    Some(p.heat_cell.alpha(alpha))
+}
+
+/// Reusable WinUI 3 pill toggle switch.
+pub fn render_toggle_switch(
+    id: impl Into<gpui_kit::ElementId>,
+    checked: bool,
+    enabled: bool,
+    p: UiPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let track_bg = if checked {
+        p.accent
+    } else if p.is_dark {
+        hsla(0., 0., 1., 0.12)
+    } else {
+        hsla(0., 0., 0., 0.14)
+    };
+    let thumb_bg: Hsla = if checked {
+        if p.is_dark {
+            rgb(0x0f172a).into()
+        } else {
+            rgb(0xffffff).into()
+        }
+    } else {
+        p.text_secondary
+    };
+
+    div()
+        .id(id)
+        .w(px(38.))
+        .h(px(20.))
+        .px(px(3.))
+        .rounded_full()
+        .bg(track_bg)
+        .border_1()
+        .border_color(if checked {
+            p.accent
+        } else {
+            p.border_strong
+        })
+        .flex()
+        .items_center()
+        .when(checked, |el| el.justify_end())
+        .when(!checked, |el| el.justify_start())
+        .when(enabled, |el| el.cursor_pointer().on_click(on_click))
+        .when(!enabled, |el| el.opacity(0.5))
+        .child(div().size(px(14.)).rounded_full().bg(thumb_bg))
+}

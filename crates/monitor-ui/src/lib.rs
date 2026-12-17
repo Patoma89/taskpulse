@@ -1,0 +1,2324 @@
+mod about_view;
+mod charts;
+mod components_view;
+mod connections_view;
+mod file_locks_view;
+mod history_view;
+mod icon_cache;
+mod palette;
+mod performance_view;
+mod processes_view;
+mod services_view;
+mod settings_view;
+mod startup_view;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Icon, Sizable as _, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use monitor_core::format::{format_bytes, format_uptime};
+use monitor_core::{
+    AppSettings, ConnectionEntry, FileLocker, ProcessDetails, ProcessEntry, ProcessPriority,
+    ProcessRule, ServiceEntry, ServiceStartMode, SortColumn, SortOrder, StartupEntry,
+    SystemMonitor, SystemSnapshot, delete_service, export_settings_backup,
+    filter_and_sort_processes, find_file_lockers, import_settings_json, inspect_process_details,
+    is_autostart_enabled, is_process_elevated, is_taskmgr_replaced, list_connections,
+    list_services, list_startup_items, load_settings, open_url, open_windows_task_manager,
+    relaunch_as_admin, restart_service, reveal_in_explorer, save_settings, set_autostart_enabled,
+    set_efficiency_mode, set_process_priority, set_process_suspended, set_service_start_mode,
+    set_startup_enabled, set_taskmgr_replaced, start_service, stop_service, terminate_pids,
+    terminate_process, terminate_process_tree,
+};
+
+use icon_cache::ProcessIconCache;
+pub use palette::BackdropMode;
+use palette::{AccentPreset, UiPalette, tabular_nums};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorTab {
+    Processes,
+    Performance,
+    Services,
+    Startup,
+    Connections,
+    FileLocks,
+    History,
+    Components,
+    Settings,
+    About,
+}
+
+impl MonitorTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Processes => "Procesos",
+            Self::Performance => "Rendimiento",
+            Self::Services => "Servicios",
+            Self::Startup => "Inicio",
+            Self::Connections => "Conexiones",
+            Self::FileLocks => "Archivos en uso",
+            Self::History => "Historial",
+            Self::Components => "Componentes",
+            Self::Settings => "Configuración",
+            Self::About => "Acerca de",
+        }
+    }
+
+    pub fn all() -> [Self; 10] {
+        [
+            Self::Processes,
+            Self::Performance,
+            Self::Services,
+            Self::Startup,
+            Self::Connections,
+            Self::FileLocks,
+            Self::History,
+            Self::Components,
+            Self::Settings,
+            Self::About,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerfSection {
+    Cpu,
+    Memory,
+    Disks,
+    Network,
+    Gpu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComponentsSection {
+    SystemTray,
+    DesktopMonitor,
+    TaskbarMonitor,
+    Thresholds,
+    MoreComponents,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsSection {
+    Appearance,
+    StartupTray,
+    Shortcuts,
+    Permissions,
+    Animations,
+    DataHistory,
+    AiAccess,
+    Rules,
+    Updates,
+    ImportExport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryMetric {
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+    Gpu,
+}
+
+impl HistoryMetric {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Memory => "Memoria",
+            Self::Disk => "Disco",
+            Self::Network => "Red",
+            Self::Gpu => "GPU",
+        }
+    }
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Cpu => "Uso de CPU",
+            Self::Memory => "Memoria en uso",
+            Self::Disk => "Actividad de disco",
+            Self::Network => "Tráfico de red",
+            Self::Gpu => "Memoria GPU",
+        }
+    }
+
+    pub(crate) fn all() -> [Self; 5] {
+        [
+            Self::Cpu,
+            Self::Memory,
+            Self::Disk,
+            Self::Network,
+            Self::Gpu,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryTableMode {
+    Moment,
+    Interval,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProcessContextMenu {
+    pub position: Point<Pixels>,
+    pub target_pid: u32,
+    pub target_name: String,
+    pub exe_path: Option<String>,
+    pub group_key: Option<String>,
+    pub group_pids: Vec<u32>,
+    pub group_expanded: bool,
+    pub show_priority_submenu: bool,
+    pub show_copy_submenu: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ServiceContextMenu {
+    pub position: Point<Pixels>,
+    pub service_name: String,
+    pub display_name: String,
+    pub pid: Option<u32>,
+    pub is_running: bool,
+    pub start_type: String,
+    pub binary_path: Option<String>,
+    pub show_copy_submenu: bool,
+    pub confirm_delete: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MonitorConfig {
+    pub initial_file_lock_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ProcessRow {
+    GroupHeader {
+        key: String,
+        name: String,
+        exe_path: Option<String>,
+        pids: Vec<u32>,
+        count: usize,
+        total_cpu: f32,
+        total_mem: u64,
+        total_read: u64,
+        total_write: u64,
+        primary_pid: u32,
+        status: String,
+        expanded: bool,
+    },
+    SingleProcess(ProcessEntry),
+    GroupChild {
+        proc_entry: ProcessEntry,
+    },
+}
+
+pub struct MonitorView {
+    monitor: Arc<Mutex<SystemMonitor>>,
+    snapshot: SystemSnapshot,
+    active_tab: MonitorTab,
+    perf_section: PerfSection,
+    paused: bool,
+    settings: AppSettings,
+    is_dark: bool,
+    backdrop_mode: BackdropMode,
+    accent: AccentPreset,
+    show_pc_panel: bool,
+    last_sample_at: Instant,
+    icon_cache: ProcessIconCache,
+
+    // Global top search box (routes to active tab)
+    global_search_input: Entity<InputState>,
+    global_query: String,
+
+    // Processes state
+    active_only: bool,
+    grouped_view: bool,
+    expanded_groups: HashSet<String>,
+    sort_by: SortColumn,
+    sort_order: SortOrder,
+    filtered_processes: Vec<ProcessEntry>,
+    display_rows: Vec<ProcessRow>,
+    selected_pid: Option<u32>,
+    selected_proc_cpu_history: VecDeque<f32>,
+    selected_proc_details: Option<(u32, ProcessDetails)>,
+    context_menu: Option<ProcessContextMenu>,
+    starred_processes: HashSet<String>,
+    suspended_pids: HashSet<u32>,
+    efficiency_pids: HashSet<u32>,
+    process_cpu_trends: HashMap<String, VecDeque<f32>>,
+    action_feedback: Option<(bool, String)>,
+    process_list_scroll: UniformListScrollHandle,
+
+    // Services state
+    services: Vec<ServiceEntry>,
+    filtered_services: Vec<ServiceEntry>,
+    selected_service: Option<String>,
+    service_feedback: Option<(bool, String)>,
+    service_context_menu: Option<ServiceContextMenu>,
+    editing_service_note: Option<String>,
+    service_note_input: Entity<InputState>,
+    service_list_scroll: UniformListScrollHandle,
+
+    // Startup state
+    startup_items: Vec<StartupEntry>,
+    filtered_startup: Vec<StartupEntry>,
+    startup_feedback: Option<(bool, String)>,
+    startup_list_scroll: UniformListScrollHandle,
+
+    // Connections state
+    connections: Vec<ConnectionEntry>,
+    filtered_connections: Vec<ConnectionEntry>,
+    connection_list_scroll: UniformListScrollHandle,
+
+    // File locks state
+    file_lock_input: Entity<InputState>,
+    file_lockers: Vec<FileLocker>,
+    file_lock_status: Option<(bool, String)>,
+
+    // History, Components & Settings state
+    history_window_secs: usize,
+    history_metric: HistoryMetric,
+    history_overlay: Option<HistoryMetric>,
+    history_table_mode: HistoryTableMode,
+    components_section: ComponentsSection,
+    components_search_input: Entity<InputState>,
+    components_query: String,
+    settings_section: SettingsSection,
+    settings_search_input: Entity<InputState>,
+    settings_query: String,
+    is_elevated: bool,
+    taskmgr_replaced: bool,
+    autostart_enabled: bool,
+    settings_feedback: Option<(bool, String)>,
+    rule_process_input: Entity<InputState>,
+    rule_draft_mode: String,
+    applied_rule_pids: HashSet<u32>,
+    show_third_party_notices: bool,
+    about_feedback: Option<(bool, String)>,
+
+    _subscriptions: Vec<Subscription>,
+    _sampler_task: Task<()>,
+}
+
+impl MonitorView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_config(MonitorConfig::default(), window, cx)
+    }
+
+    pub fn new_for_file_lock(
+        path: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_config(
+            MonitorConfig {
+                initial_file_lock_path: Some(path.into()),
+            },
+            window,
+            cx,
+        )
+    }
+
+    pub fn with_config(
+        config: MonitorConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings = load_settings();
+        let is_dark = settings.dark_mode;
+        let backdrop_mode = BackdropMode::from_key(&settings.backdrop);
+        let accent = AccentPreset::from_key(&settings.accent);
+
+        let mut monitor = SystemMonitor::new(900);
+        let initial_snapshot = monitor.sample();
+        let monitor = Arc::new(Mutex::new(monitor));
+
+        let services = list_services();
+        let startup_items = list_startup_items();
+
+        let mut icon_cache = ProcessIconCache::default();
+        icon_cache.warm_paths(
+            initial_snapshot
+                .processes
+                .iter()
+                .filter_map(|p| p.exe_path.as_deref())
+                .chain(startup_items.iter().filter_map(|s| s.exe_path.as_deref())),
+            64,
+        );
+
+        let global_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Buscar nombre, PID, ruta o servicio...")
+        });
+        let file_lock_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(r"Ruta completa del archivo (ej. C:\ruta\archivo.docx)...")
+        });
+        let service_note_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Escribe una nota para este servicio..."));
+        let components_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Buscar componentes"));
+        let settings_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Buscar configuración"));
+        let rule_process_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Nombre del programa, p. ej., chrome.exe")
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(
+            &global_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.global_query = input.read(cx).value().to_string();
+                    this.rebuild_all_filters();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &components_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.components_query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &settings_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.settings_query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+
+        let mut active_tab = MonitorTab::Processes;
+        let mut initial_lockers = Vec::new();
+        let mut initial_lock_status = None;
+        if let Some(ref initial_path) = config.initial_file_lock_path {
+            active_tab = MonitorTab::FileLocks;
+            file_lock_input.update(cx, |state, cx| {
+                state.set_value(initial_path.clone(), window, cx);
+            });
+            match find_file_lockers(initial_path) {
+                Ok(list) => {
+                    let msg = if list.is_empty() {
+                        "No se detectaron procesos bloqueando este archivo.".to_string()
+                    } else {
+                        format!("Se encontraron {} proceso(s) usando el archivo.", list.len())
+                    };
+                    initial_lock_status = Some((true, msg));
+                    initial_lockers = list;
+                }
+                Err(err) => {
+                    initial_lock_status = Some((false, err.to_string()));
+                }
+            }
+        }
+
+        let process_names = build_process_name_map(&initial_snapshot.processes);
+        let connections = list_connections(&process_names);
+
+        let sampler_monitor = Arc::clone(&monitor);
+        let sampler_task = cx.spawn(async move |this, cx| {
+            loop {
+                let (paused, interval_ms) = this
+                    .read_with(cx, |view, _| {
+                        (view.paused, view.settings.sample_interval_ms.clamp(250, 10_000))
+                    })
+                    .unwrap_or((true, 1000));
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval_ms))
+                    .await;
+
+                if paused {
+                    continue;
+                }
+
+                let monitor_bg = Arc::clone(&sampler_monitor);
+                let next_snapshot = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut guard = monitor_bg.lock().expect("monitor mutex poisoned");
+                        guard.sample()
+                    })
+                    .await;
+
+                let update_res = this.update(cx, |view, cx| {
+                    view.apply_snapshot(next_snapshot);
+                    cx.notify();
+                });
+                if update_res.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let grouped_view = settings.grouped_processes;
+        let show_pc_panel = settings.show_pc_panel;
+        let initial_starred: HashSet<String> = settings
+            .starred_processes
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let is_elevated = is_process_elevated();
+        let taskmgr_replaced = is_taskmgr_replaced();
+        let autostart_enabled = is_autostart_enabled();
+
+        let mut view = Self {
+            monitor,
+            snapshot: initial_snapshot,
+            active_tab,
+            perf_section: PerfSection::Cpu,
+            paused: false,
+            settings,
+            is_dark,
+            backdrop_mode,
+            accent,
+            show_pc_panel,
+            last_sample_at: Instant::now(),
+            icon_cache,
+            global_search_input,
+            global_query: String::new(),
+            active_only: false,
+            grouped_view,
+            expanded_groups: HashSet::new(),
+            sort_by: SortColumn::Cpu,
+            sort_order: SortOrder::Descending,
+            filtered_processes: Vec::new(),
+            display_rows: Vec::new(),
+            selected_pid: None,
+            selected_proc_cpu_history: VecDeque::with_capacity(30),
+            selected_proc_details: None,
+            context_menu: None,
+            starred_processes: initial_starred,
+            suspended_pids: HashSet::new(),
+            efficiency_pids: HashSet::new(),
+            process_cpu_trends: HashMap::new(),
+            action_feedback: None,
+            process_list_scroll: UniformListScrollHandle::new(),
+            services,
+            filtered_services: Vec::new(),
+            selected_service: None,
+            service_feedback: None,
+            service_context_menu: None,
+            editing_service_note: None,
+            service_note_input,
+            service_list_scroll: UniformListScrollHandle::new(),
+            startup_items,
+            filtered_startup: Vec::new(),
+            startup_feedback: None,
+            startup_list_scroll: UniformListScrollHandle::new(),
+            connections,
+            filtered_connections: Vec::new(),
+            connection_list_scroll: UniformListScrollHandle::new(),
+            file_lock_input,
+            file_lockers: initial_lockers,
+            file_lock_status: initial_lock_status,
+            history_window_secs: 300,
+            history_metric: HistoryMetric::Cpu,
+            history_overlay: Some(HistoryMetric::Memory),
+            history_table_mode: HistoryTableMode::Moment,
+            components_section: ComponentsSection::SystemTray,
+            components_search_input,
+            components_query: String::new(),
+            settings_section: SettingsSection::Appearance,
+            settings_search_input,
+            settings_query: String::new(),
+            is_elevated,
+            taskmgr_replaced,
+            autostart_enabled,
+            settings_feedback: None,
+            rule_process_input,
+            rule_draft_mode: "efficiency".to_string(),
+            applied_rule_pids: HashSet::new(),
+            show_third_party_notices: false,
+            about_feedback: None,
+            _subscriptions: subscriptions,
+            _sampler_task: sampler_task,
+        };
+        view.update_process_trends();
+        view.rebuild_all_filters();
+        view
+    }
+
+    pub(crate) fn palette(&self) -> UiPalette {
+        UiPalette::for_mode(self.is_dark, self.backdrop_mode, self.accent)
+    }
+
+    pub(crate) fn scroll_phase(&self) -> f32 {
+        if self.paused || !self.settings.smooth_60fps {
+            0.0
+        } else {
+            let interval = (self.settings.sample_interval_ms as f32 / 1000.0).max(0.25);
+            (self.last_sample_at.elapsed().as_secs_f32() / interval).clamp(0.0, 1.0)
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        self.settings.dark_mode = self.is_dark;
+        self.settings.theme_mode = if self.is_dark {
+            "dark".to_string()
+        } else {
+            "light".to_string()
+        };
+        self.settings.backdrop = self.backdrop_mode.as_key().to_string();
+        self.settings.accent = self.accent.as_key().to_string();
+        self.settings.grouped_processes = self.grouped_view;
+        self.settings.show_pc_panel = self.show_pc_panel;
+        let mut starred: Vec<String> = self.starred_processes.iter().cloned().collect();
+        starred.sort();
+        self.settings.starred_processes = starred;
+        let _ = save_settings(&self.settings);
+    }
+
+    pub(crate) fn update_setting(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut AppSettings),
+    ) {
+        f(&mut self.settings);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn update_process_trends(&mut self) {
+        let mut cpu_by_name: HashMap<String, f32> = HashMap::new();
+        let mut live_pids: HashSet<u32> = HashSet::with_capacity(self.snapshot.processes.len());
+        for proc_entry in &self.snapshot.processes {
+            live_pids.insert(proc_entry.pid);
+            let key = proc_entry.name.to_ascii_lowercase();
+            *cpu_by_name.entry(key).or_insert(0.0) += proc_entry.cpu_percent;
+        }
+        for (key, cpu) in &cpu_by_name {
+            let queue = self
+                .process_cpu_trends
+                .entry(key.clone())
+                .or_insert_with(|| VecDeque::with_capacity(24));
+            if queue.len() >= 24 {
+                queue.pop_front();
+            }
+            queue.push_back(cpu.clamp(0.0, 100.0));
+        }
+        self.process_cpu_trends.retain(|k, _| cpu_by_name.contains_key(k));
+        self.suspended_pids.retain(|pid| live_pids.contains(pid));
+        self.efficiency_pids.retain(|pid| live_pids.contains(pid));
+        self.applied_rule_pids.retain(|pid| live_pids.contains(pid));
+        self.enforce_process_rules();
+    }
+
+    fn enforce_process_rules(&mut self) {
+        if self.settings.process_rules.is_empty() {
+            return;
+        }
+        for proc_entry in &self.snapshot.processes {
+            if self.applied_rule_pids.contains(&proc_entry.pid) {
+                continue;
+            }
+            let pname = proc_entry.name.to_ascii_lowercase();
+            if let Some(rule) = self
+                .settings
+                .process_rules
+                .iter()
+                .find(|r| r.process_name.eq_ignore_ascii_case(&pname))
+            {
+                if rule.efficiency_mode {
+                    let _ = set_efficiency_mode(proc_entry.pid, true);
+                    self.efficiency_pids.insert(proc_entry.pid);
+                } else {
+                    let prio = match rule.priority.as_str() {
+                        "low" => ProcessPriority::BelowNormal,
+                        "high" => ProcessPriority::High,
+                        _ => ProcessPriority::Normal,
+                    };
+                    let _ = set_process_priority(proc_entry.pid, prio);
+                }
+                self.applied_rule_pids.insert(proc_entry.pid);
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, snapshot: SystemSnapshot) {
+        self.snapshot = snapshot;
+        self.last_sample_at = Instant::now();
+        self.icon_cache.warm_paths(
+            self.snapshot
+                .processes
+                .iter()
+                .filter_map(|p| p.exe_path.as_deref()),
+            24,
+        );
+        self.update_process_trends();
+
+        if let Some(pid) = self.selected_pid {
+            if let Some(proc_entry) = self.snapshot.processes.iter().find(|p| p.pid == pid) {
+                if self.selected_proc_cpu_history.len() >= 30 {
+                    self.selected_proc_cpu_history.pop_front();
+                }
+                self.selected_proc_cpu_history
+                    .push_back(proc_entry.cpu_percent);
+                let exe = proc_entry.exe_path.clone();
+                self.selected_proc_details = Some((
+                    pid,
+                    inspect_process_details(pid, exe.as_deref(), &self.snapshot.processes),
+                ));
+            }
+        }
+
+        self.rebuild_filtered_processes();
+        if self.active_tab == MonitorTab::Connections {
+            let names = build_process_name_map(&self.snapshot.processes);
+            self.connections = list_connections(&names);
+            self.rebuild_filtered_connections();
+        }
+    }
+
+    pub(crate) fn set_tab(&mut self, tab: MonitorTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        self.context_menu = None;
+        self.service_context_menu = None;
+        match tab {
+            MonitorTab::Connections => self.refresh_connections(cx),
+            MonitorTab::Services => self.refresh_services(cx),
+            MonitorTab::Startup => self.refresh_startup(cx),
+            _ => cx.notify(),
+        }
+    }
+
+    pub(crate) fn open_perf_section(&mut self, section: PerfSection, cx: &mut Context<Self>) {
+        self.perf_section = section;
+        self.active_tab = MonitorTab::Performance;
+        cx.notify();
+    }
+
+    pub(crate) fn set_perf_section(&mut self, section: PerfSection, cx: &mut Context<Self>) {
+        self.perf_section = section;
+        cx.notify();
+    }
+
+    pub(crate) fn set_active_only(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.active_only = enabled;
+        self.rebuild_filtered_processes();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_active_only(&mut self, cx: &mut Context<Self>) {
+        self.set_active_only(!self.active_only, cx);
+    }
+
+    pub(crate) fn toggle_grouped_view(&mut self, cx: &mut Context<Self>) {
+        self.grouped_view = !self.grouped_view;
+        self.rebuild_display_rows();
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_pc_panel(&mut self, cx: &mut Context<Self>) {
+        self.show_pc_panel = !self.show_pc_panel;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_group_expanded(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.expanded_groups.remove(&key) {
+            self.expanded_groups.insert(key);
+        }
+        self.rebuild_display_rows();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected_pid = None;
+        self.selected_proc_cpu_history.clear();
+        self.selected_proc_details = None;
+        self.action_feedback = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        self.paused = !self.paused;
+        cx.notify();
+    }
+
+    pub(crate) fn set_dark_mode(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_dark = dark;
+        let next_mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        Theme::change(next_mode, Some(window), cx);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_dark_mode(!self.is_dark, window, cx);
+    }
+
+    pub(crate) fn set_backdrop(
+        &mut self,
+        backdrop: BackdropMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.backdrop_mode = backdrop;
+        window.set_background_appearance(backdrop.to_window_appearance());
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_backdrop(self.backdrop_mode.next(), window, cx);
+    }
+
+    pub(crate) fn set_accent(&mut self, accent: AccentPreset, cx: &mut Context<Self>) {
+        self.accent = accent;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn set_sample_interval(&mut self, ms: u64, cx: &mut Context<Self>) {
+        self.settings.sample_interval_ms = ms;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_sort(&mut self, col: SortColumn, cx: &mut Context<Self>) {
+        if self.sort_by == col {
+            self.sort_order = self.sort_order.toggle();
+        } else {
+            self.sort_by = col;
+            self.sort_order = match col {
+                SortColumn::Name | SortColumn::Pid | SortColumn::Status => SortOrder::Ascending,
+                SortColumn::Cpu | SortColumn::Memory | SortColumn::Disk => SortOrder::Descending,
+            };
+        }
+        self.rebuild_filtered_processes();
+        cx.notify();
+    }
+
+    pub(crate) fn select_process(&mut self, pid: u32, cx: &mut Context<Self>) {
+        if self.selected_pid != Some(pid) {
+            self.selected_pid = Some(pid);
+            self.selected_proc_cpu_history.clear();
+            if let Some(proc_entry) = self.snapshot.processes.iter().find(|p| p.pid == pid) {
+                self.selected_proc_cpu_history
+                    .push_back(proc_entry.cpu_percent);
+                let exe = proc_entry.exe_path.clone();
+                self.selected_proc_details = Some((
+                    pid,
+                    inspect_process_details(pid, exe.as_deref(), &self.snapshot.processes),
+                ));
+            } else {
+                self.selected_proc_details = None;
+            }
+        } else if self.selected_proc_details.as_ref().is_none_or(|(p, _)| *p != pid) {
+            let exe = self
+                .snapshot
+                .processes
+                .iter()
+                .find(|p| p.pid == pid)
+                .and_then(|p| p.exe_path.as_deref());
+            self.selected_proc_details = Some((
+                pid,
+                inspect_process_details(pid, exe, &self.snapshot.processes),
+            ));
+        }
+        self.show_pc_panel = true;
+        cx.notify();
+    }
+
+    pub(crate) fn jump_to_process_details(&mut self, pid: u32, cx: &mut Context<Self>) {
+        self.active_tab = MonitorTab::Processes;
+        self.show_pc_panel = true;
+        self.context_menu = None;
+        self.select_process(pid, cx);
+    }
+
+    pub(crate) fn open_context_menu(&mut self, menu: ProcessContextMenu, cx: &mut Context<Self>) {
+        self.service_context_menu = None;
+        self.context_menu = Some(menu);
+        cx.notify();
+    }
+
+    pub(crate) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_service_context_menu(
+        &mut self,
+        menu: ServiceContextMenu,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.service_context_menu = Some(menu);
+        cx.notify();
+    }
+
+    pub(crate) fn close_service_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.service_context_menu.is_some() {
+            self.service_context_menu = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn kill_process_tree(&mut self, pid: u32, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        match terminate_process_tree(pid, &self.snapshot.processes) {
+            Ok(count) => {
+                self.action_feedback = Some((
+                    true,
+                    format!("Árbol del PID {pid} finalizado ({count} proceso(s))."),
+                ));
+                if self.selected_pid == Some(pid) {
+                    self.selected_pid = None;
+                    self.selected_proc_cpu_history.clear();
+                    self.selected_proc_details = None;
+                }
+                self.sample_now(cx);
+            }
+            Err(err) => {
+                self.action_feedback = Some((false, err.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn kill_group_processes(
+        &mut self,
+        pids: Vec<u32>,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        match terminate_pids(&pids) {
+            Ok(count) => {
+                self.action_feedback = Some((
+                    true,
+                    format!("Se finalizaron {count} proceso(s) de '{name}'."),
+                ));
+                if let Some(sel) = self.selected_pid
+                    && pids.contains(&sel)
+                {
+                    self.selected_pid = None;
+                    self.selected_proc_cpu_history.clear();
+                    self.selected_proc_details = None;
+                }
+                self.sample_now(cx);
+            }
+            Err(err) => {
+                self.action_feedback = Some((false, err.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn toggle_suspend_process(&mut self, pid: u32, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let next_suspend = !self.suspended_pids.contains(&pid);
+        match set_process_suspended(pid, next_suspend) {
+            Ok(()) => {
+                if next_suspend {
+                    self.suspended_pids.insert(pid);
+                } else {
+                    self.suspended_pids.remove(&pid);
+                }
+                self.action_feedback = Some((
+                    true,
+                    format!(
+                        "PID {pid} {} correctamente.",
+                        if next_suspend { "suspendido" } else { "reanudado" }
+                    ),
+                ));
+            }
+            Err(err) => {
+                self.action_feedback = Some((false, err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_efficiency_mode(&mut self, pid: u32, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let next_eff = !self.efficiency_pids.contains(&pid);
+        match set_efficiency_mode(pid, next_eff) {
+            Ok(()) => {
+                if next_eff {
+                    self.efficiency_pids.insert(pid);
+                } else {
+                    self.efficiency_pids.remove(&pid);
+                }
+                if self.selected_pid == Some(pid) {
+                    let exe = self
+                        .snapshot
+                        .processes
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .and_then(|p| p.exe_path.as_deref());
+                    self.selected_proc_details = Some((
+                        pid,
+                        inspect_process_details(pid, exe, &self.snapshot.processes),
+                    ));
+                }
+                self.action_feedback = Some((
+                    true,
+                    format!(
+                        "Modo de eficiencia {} para PID {pid}.",
+                        if next_eff { "activado" } else { "desactivado" }
+                    ),
+                ));
+            }
+            Err(err) => {
+                self.action_feedback = Some((false, err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_pid_priority(
+        &mut self,
+        pid: u32,
+        priority: ProcessPriority,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        match set_process_priority(pid, priority) {
+            Ok(()) => {
+                if self.selected_pid == Some(pid) {
+                    let exe = self
+                        .snapshot
+                        .processes
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .and_then(|p| p.exe_path.as_deref());
+                    self.selected_proc_details = Some((
+                        pid,
+                        inspect_process_details(pid, exe, &self.snapshot.processes),
+                    ));
+                }
+                self.action_feedback = Some((
+                    true,
+                    format!("Prioridad del PID {pid} cambiada a '{}'.", priority.label()),
+                ));
+            }
+            Err(err) => {
+                self.action_feedback = Some((false, err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_starred_process(&mut self, name: String, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        let key = name.to_ascii_lowercase();
+        let added = if self.starred_processes.remove(&key) {
+            false
+        } else {
+            self.starred_processes.insert(key);
+            true
+        };
+        self.persist_settings();
+        self.action_feedback = Some((
+            true,
+            if added {
+                format!("'{name}' añadido a destacados.")
+            } else {
+                format!("'{name}' quitado de destacados.")
+            },
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn copy_to_clipboard(
+        &mut self,
+        text: String,
+        feedback: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.action_feedback = Some((true, feedback));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_history_overlay(&mut self, metric: HistoryMetric, cx: &mut Context<Self>) {
+        if self.history_metric == metric {
+            return;
+        }
+        if self.history_overlay == Some(metric) {
+            self.history_overlay = None;
+        } else {
+            self.history_overlay = Some(metric);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn selected_process(&self) -> Option<&ProcessEntry> {
+        let pid = self.selected_pid?;
+        self.filtered_processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .or_else(|| self.snapshot.processes.iter().find(|p| p.pid == pid))
+    }
+
+    pub(crate) fn reveal_selected_in_explorer(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_process().and_then(|p| p.exe_path.clone()) else {
+            self.action_feedback = Some((
+                false,
+                "Este proceso no expone una ruta de ejecutable accesible.".to_string(),
+            ));
+            cx.notify();
+            return;
+        };
+
+        if let Err(err) = reveal_in_explorer(&path) {
+            self.action_feedback = Some((false, err.to_string()));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn terminate_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_pid else {
+            return;
+        };
+        self.terminate_pid(pid, cx);
+    }
+
+    pub(crate) fn terminate_pid(&mut self, pid: u32, cx: &mut Context<Self>) {
+        match terminate_process(pid) {
+            Ok(()) => {
+                self.action_feedback =
+                    Some((true, format!("Proceso {pid} finalizado correctamente.")));
+                if self.selected_pid == Some(pid) {
+                    self.selected_pid = None;
+                    self.selected_proc_cpu_history.clear();
+                }
+                self.sample_now(cx);
+            }
+            Err(err) => {
+                self.action_feedback = Some((false, err.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn refresh_connections(&mut self, cx: &mut Context<Self>) {
+        let names = build_process_name_map(&self.snapshot.processes);
+        self.connections = list_connections(&names);
+        self.rebuild_filtered_connections();
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_services(&mut self, cx: &mut Context<Self>) {
+        self.services = list_services();
+        self.rebuild_filtered_services();
+        cx.notify();
+    }
+
+    pub(crate) fn select_service(&mut self, name: String, cx: &mut Context<Self>) {
+        self.selected_service = Some(name);
+        self.service_feedback = None;
+        cx.notify();
+    }
+
+    pub(crate) fn control_selected_service(&mut self, op: &str, cx: &mut Context<Self>) {
+        let Some(name) = self.selected_service.clone() else {
+            return;
+        };
+        self.control_named_service(name, op, cx);
+    }
+
+    pub(crate) fn control_named_service(
+        &mut self,
+        name: String,
+        op: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.service_context_menu = None;
+        let res = match op {
+            "start" => start_service(&name),
+            "stop" => stop_service(&name),
+            _ => restart_service(&name),
+        };
+        match res {
+            Ok(()) => {
+                self.service_feedback = Some((true, format!("Servicio '{name}' actualizado.")));
+                self.refresh_services(cx);
+            }
+            Err(err) => {
+                self.service_feedback = Some((false, err.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn change_service_start_mode(
+        &mut self,
+        name: String,
+        mode: ServiceStartMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.service_context_menu = None;
+        match set_service_start_mode(&name, mode) {
+            Ok(()) => {
+                self.service_feedback = Some((
+                    true,
+                    format!("Tipo de inicio de '{name}' cambiado a '{}'.", mode.label()),
+                ));
+                self.refresh_services(cx);
+            }
+            Err(err) => {
+                self.service_feedback = Some((false, err.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn remove_service(&mut self, name: String, cx: &mut Context<Self>) {
+        self.service_context_menu = None;
+        match delete_service(&name) {
+            Ok(()) => {
+                if self.selected_service.as_deref() == Some(name.as_str()) {
+                    self.selected_service = None;
+                }
+                self.service_feedback =
+                    Some((true, format!("Servicio '{name}' marcado para eliminación.")));
+                self.refresh_services(cx);
+            }
+            Err(err) => {
+                self.service_feedback = Some((false, err.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn toggle_pin_service(&mut self, name: String, cx: &mut Context<Self>) {
+        self.service_context_menu = None;
+        let key = name.to_ascii_lowercase();
+        if let Some(pos) = self.settings.pinned_services.iter().position(|s| s == &key) {
+            self.settings.pinned_services.remove(pos);
+            self.service_feedback = Some((true, format!("'{name}' desanclado.")));
+        } else {
+            self.settings.pinned_services.push(key);
+            self.service_feedback = Some((true, format!("'{name}' anclado arriba.")));
+        }
+        self.persist_settings();
+        self.rebuild_filtered_services();
+        cx.notify();
+    }
+
+    pub(crate) fn begin_edit_service_note(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.service_context_menu = None;
+        let existing = self
+            .settings
+            .service_notes
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        self.service_note_input.update(cx, |state, cx| {
+            state.set_value(existing, window, cx);
+        });
+        self.editing_service_note = Some(name);
+        cx.notify();
+    }
+
+    pub(crate) fn save_service_note(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.editing_service_note.take() else {
+            return;
+        };
+        let note = self.service_note_input.read(cx).value().trim().to_string();
+        let key = name.to_ascii_lowercase();
+        if note.is_empty() {
+            self.settings.service_notes.remove(&key);
+            self.service_feedback = Some((true, format!("Nota quitada de '{name}'.")));
+        } else {
+            self.settings.service_notes.insert(key, note);
+            self.service_feedback = Some((true, format!("Nota guardada para '{name}'.")));
+        }
+        self.persist_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_service_note(&mut self, cx: &mut Context<Self>) {
+        if let Some(name) = self.editing_service_note.take() {
+            self.settings
+                .service_notes
+                .remove(&name.to_ascii_lowercase());
+            self.persist_settings();
+            self.service_feedback = Some((true, format!("Nota eliminada de '{name}'.")));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_service_note(&mut self, cx: &mut Context<Self>) {
+        self.editing_service_note = None;
+        cx.notify();
+    }
+
+    pub(crate) fn clear_history_data(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut guard) = self.monitor.lock() {
+            guard.clear_history();
+        }
+        self.snapshot.history.clear();
+        self.process_cpu_trends.clear();
+        self.selected_proc_cpu_history.clear();
+        self.settings_feedback = Some((true, "Historial de sesión reiniciado.".to_string()));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let next = !self.autostart_enabled;
+        match set_autostart_enabled(next) {
+            Ok(()) => {
+                self.autostart_enabled = next;
+                self.settings_feedback = Some((
+                    true,
+                    if next {
+                        "RustyTasks agregado al inicio de Windows.".to_string()
+                    } else {
+                        "RustyTasks quitado del inicio de Windows.".to_string()
+                    },
+                ));
+            }
+            Err(err) => {
+                self.settings_feedback = Some((false, err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_relaunch_admin(&mut self, cx: &mut Context<Self>) {
+        match relaunch_as_admin() {
+            Ok(()) => {
+                self.settings_feedback = Some((
+                    true,
+                    "Se abrió una nueva ventana elevada como Administrador.".to_string(),
+                ));
+            }
+            Err(err) => {
+                self.settings_feedback = Some((false, err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_permissions_status(&mut self, cx: &mut Context<Self>) {
+        self.is_elevated = is_process_elevated();
+        self.taskmgr_replaced = is_taskmgr_replaced();
+        self.settings_feedback = Some((
+            true,
+            format!(
+                "Estado actualizado: {} · TaskMgr {}.",
+                if self.is_elevated {
+                    "Administrador"
+                } else {
+                    "Estándar"
+                },
+                if self.taskmgr_replaced {
+                    "sustituido por TaskPulse"
+                } else {
+                    "predeterminado de Windows"
+                }
+            ),
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_taskmgr_replacement(&mut self, cx: &mut Context<Self>) {
+        let next = !self.taskmgr_replaced;
+        match set_taskmgr_replaced(next) {
+            Ok(()) => {
+                self.taskmgr_replaced = is_taskmgr_replaced();
+                self.settings_feedback = Some((
+                    true,
+                    if self.taskmgr_replaced {
+                        "Ctrl+Shift+Esc ahora abrirá TaskPulse.".to_string()
+                    } else {
+                        "Se restauró el Administrador de tareas de Windows.".to_string()
+                    },
+                ));
+            }
+            Err(err) => {
+                self.settings_feedback = Some((false, err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn launch_windows_taskmgr(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = open_windows_task_manager() {
+            self.settings_feedback = Some((false, err.to_string()));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn add_process_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.rule_process_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.settings_feedback = Some((
+                false,
+                "Escribí el nombre del ejecutable (por ej. chrome.exe).".to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        let efficiency_mode = self.rule_draft_mode == "efficiency";
+        let priority = if efficiency_mode {
+            "low".to_string()
+        } else {
+            self.rule_draft_mode.clone()
+        };
+        self.settings
+            .process_rules
+            .retain(|r| !r.process_name.eq_ignore_ascii_case(&raw));
+        self.settings.process_rules.push(ProcessRule {
+            process_name: raw.clone(),
+            priority,
+            efficiency_mode,
+        });
+        self.rule_process_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+        });
+        self.applied_rule_pids.clear();
+        self.enforce_process_rules();
+        self.persist_settings();
+        self.settings_feedback = Some((true, format!("Regla automática guardada para '{raw}'.")));
+        cx.notify();
+    }
+
+    pub(crate) fn remove_process_rule(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.settings.process_rules.len() {
+            let removed = self.settings.process_rules.remove(idx);
+            self.persist_settings();
+            self.settings_feedback = Some((
+                true,
+                format!("Regla eliminada para '{}'.", removed.process_name),
+            ));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn export_settings_to_file(&mut self, cx: &mut Context<Self>) {
+        match export_settings_backup(&self.settings) {
+            Ok(path) => {
+                let json = monitor_core::serialize_settings_json(&self.settings);
+                cx.write_to_clipboard(ClipboardItem::new_string(json));
+                let _ = reveal_in_explorer(&path.to_string_lossy());
+                self.settings_feedback = Some((
+                    true,
+                    format!(
+                        "Configuración exportada a '{}' y copiada al portapapeles.",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(err) => {
+                self.settings_feedback = Some((false, err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn import_settings_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        match import_settings_json(&raw) {
+            Ok(imported) => {
+                self.settings = imported;
+                self.is_dark = self.settings.dark_mode;
+                self.backdrop_mode = BackdropMode::from_key(&self.settings.backdrop);
+                self.accent = AccentPreset::from_key(&self.settings.accent);
+                self.grouped_view = self.settings.grouped_processes;
+                self.show_pc_panel = self.settings.show_pc_panel;
+                self.starred_processes = self
+                    .settings
+                    .starred_processes
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                Theme::change(
+                    if self.is_dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
+                    Some(window),
+                    cx,
+                );
+                window.set_background_appearance(self.backdrop_mode.to_window_appearance());
+                self.applied_rule_pids.clear();
+                self.enforce_process_rules();
+                self.persist_settings();
+                self.rebuild_filtered_services();
+                self.rebuild_display_rows();
+                self.settings_feedback = Some((
+                    true,
+                    "Configuración importada correctamente desde el portapapeles.".to_string(),
+                ));
+            }
+            Err(err) => {
+                self.settings_feedback = Some((false, err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_external_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(err) = open_url(url) {
+            let msg = err.to_string();
+            self.about_feedback = Some((false, msg.clone()));
+            self.settings_feedback = Some((false, msg));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let gpu_name = self
+            .snapshot
+            .gpus
+            .first()
+            .map(|g| g.name.as_str())
+            .unwrap_or("Sin GPU DXGI");
+        let report = format!(
+            "TaskPulse v0.1.0 · Suite Pulse (MIT)\nEquipo: {}\nSistema: {}\nCPU: {} ({} hilos lógicos)\nRAM: {} / {}\nGPU: {}\nPrivilegios: {}\nApariencia: {} · {}",
+            self.snapshot.host_name,
+            self.snapshot.os_name,
+            self.snapshot.cpu_brand,
+            self.snapshot.logical_cores,
+            format_bytes(self.snapshot.memory.used_bytes),
+            format_bytes(self.snapshot.memory.total_bytes),
+            gpu_name,
+            if self.is_elevated {
+                "Administrador"
+            } else {
+                "Estándar"
+            },
+            if self.is_dark { "Oscuro" } else { "Claro" },
+            self.backdrop_mode.label(),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(report));
+        self.about_feedback = Some((
+            true,
+            "Información de diagnóstico copiada al portapapeles.".to_string(),
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn reset_settings_to_defaults(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = AppSettings::default();
+        self.is_dark = self.settings.dark_mode;
+        self.backdrop_mode = BackdropMode::from_key(&self.settings.backdrop);
+        self.accent = AccentPreset::from_key(&self.settings.accent);
+        self.grouped_view = self.settings.grouped_processes;
+        self.show_pc_panel = self.settings.show_pc_panel;
+        self.starred_processes.clear();
+        Theme::change(
+            if self.is_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            Some(window),
+            cx,
+        );
+        window.set_background_appearance(self.backdrop_mode.to_window_appearance());
+        self.persist_settings();
+        self.rebuild_filtered_services();
+        self.rebuild_display_rows();
+        self.settings_feedback = Some((true, "Configuración restablecida a valores predeterminados.".to_string()));
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_startup(&mut self, cx: &mut Context<Self>) {
+        self.startup_items = list_startup_items();
+        self.icon_cache.warm_paths(
+            self.startup_items
+                .iter()
+                .filter_map(|s| s.exe_path.as_deref()),
+            32,
+        );
+        self.rebuild_filtered_startup();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_startup_item(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(entry) = self.startup_items.iter().find(|i| i.id == id).cloned() else {
+            return;
+        };
+        let next = !entry.enabled;
+        match set_startup_enabled(&entry, next) {
+            Ok(()) => {
+                self.startup_feedback = Some((
+                    true,
+                    format!(
+                        "'{}' {} en el inicio.",
+                        entry.name,
+                        if next { "habilitado" } else { "deshabilitado" }
+                    ),
+                ));
+                self.refresh_startup(cx);
+            }
+            Err(err) => {
+                self.startup_feedback = Some((false, err.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn scan_file_locks(&mut self, cx: &mut Context<Self>) {
+        let path = self.file_lock_input.read(cx).value().to_string();
+        match find_file_lockers(&path) {
+            Ok(list) => {
+                let msg = if list.is_empty() {
+                    "Ningún proceso está bloqueando este archivo en este momento.".to_string()
+                } else {
+                    format!("{} proceso(s) manteniendo este archivo abierto.", list.len())
+                };
+                self.file_lockers = list;
+                self.file_lock_status = Some((true, msg));
+            }
+            Err(err) => {
+                self.file_lockers.clear();
+                self.file_lock_status = Some((false, err.to_string()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn sample_now(&mut self, cx: &mut Context<Self>) {
+        let monitor_bg = Arc::clone(&self.monitor);
+        cx.spawn(async move |this, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = monitor_bg.lock().expect("monitor mutex poisoned");
+                    guard.sample()
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.apply_snapshot(snap);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn rebuild_all_filters(&mut self) {
+        self.rebuild_filtered_processes();
+        self.rebuild_filtered_services();
+        self.rebuild_filtered_startup();
+        self.rebuild_filtered_connections();
+    }
+
+    fn rebuild_filtered_processes(&mut self) {
+        let mut items = filter_and_sort_processes(
+            &self.snapshot.processes,
+            &self.global_query,
+            self.sort_by,
+            self.sort_order,
+        );
+        if self.active_only {
+            items.retain(|p| p.cpu_percent >= 0.05 || p.total_disk_bytes() > 0);
+        }
+        self.filtered_processes = items;
+        self.rebuild_display_rows();
+    }
+
+    fn rebuild_display_rows(&mut self) {
+        if !self.grouped_view {
+            self.display_rows = self
+                .filtered_processes
+                .iter()
+                .cloned()
+                .map(ProcessRow::SingleProcess)
+                .collect();
+            return;
+        }
+
+        struct GroupBucket {
+            key: String,
+            name: String,
+            exe_path: Option<String>,
+            items: Vec<ProcessEntry>,
+            total_cpu: f32,
+            total_mem: u64,
+            total_read: u64,
+            total_write: u64,
+        }
+
+        let mut buckets: Vec<GroupBucket> = Vec::new();
+        let mut index_by_key: HashMap<String, usize> = HashMap::new();
+
+        for proc_entry in &self.filtered_processes {
+            let key = proc_entry.name.to_ascii_lowercase();
+            if let Some(&idx) = index_by_key.get(&key) {
+                let bucket = &mut buckets[idx];
+                bucket.total_cpu += proc_entry.cpu_percent;
+                bucket.total_mem = bucket.total_mem.saturating_add(proc_entry.memory_bytes);
+                bucket.total_read = bucket.total_read.saturating_add(proc_entry.disk_read_bytes);
+                bucket.total_write = bucket
+                    .total_write
+                    .saturating_add(proc_entry.disk_write_bytes);
+                if bucket.exe_path.is_none() && proc_entry.exe_path.is_some() {
+                    bucket.exe_path = proc_entry.exe_path.clone();
+                }
+                bucket.items.push(proc_entry.clone());
+            } else {
+                let idx = buckets.len();
+                index_by_key.insert(key.clone(), idx);
+                buckets.push(GroupBucket {
+                    key,
+                    name: proc_entry.name.clone(),
+                    exe_path: proc_entry.exe_path.clone(),
+                    total_cpu: proc_entry.cpu_percent,
+                    total_mem: proc_entry.memory_bytes,
+                    total_read: proc_entry.disk_read_bytes,
+                    total_write: proc_entry.disk_write_bytes,
+                    items: vec![proc_entry.clone()],
+                });
+            }
+        }
+
+        buckets.sort_by(|a, b| {
+            let ord = match self.sort_by {
+                SortColumn::Name => a.key.cmp(&b.key),
+                SortColumn::Pid => a.items[0].pid.cmp(&b.items[0].pid),
+                SortColumn::Cpu => a
+                    .total_cpu
+                    .total_cmp(&b.total_cpu)
+                    .then_with(|| a.total_mem.cmp(&b.total_mem)),
+                SortColumn::Memory => a.total_mem.cmp(&b.total_mem),
+                SortColumn::Disk => (a.total_read + a.total_write).cmp(&(b.total_read + b.total_write)),
+                SortColumn::Status => a.items[0].status.cmp(&b.items[0].status),
+            };
+            match self.sort_order {
+                SortOrder::Ascending => ord,
+                SortOrder::Descending => ord.reverse(),
+            }
+        });
+
+        let mut rows = Vec::with_capacity(self.filtered_processes.len());
+        for bucket in buckets {
+            if bucket.items.len() == 1 {
+                rows.push(ProcessRow::SingleProcess(
+                    bucket.items.into_iter().next().unwrap(),
+                ));
+            } else {
+                let expanded = self.expanded_groups.contains(&bucket.key);
+                let count = bucket.items.len();
+                let primary_pid = bucket.items[0].pid;
+                let status = bucket.items[0].status.clone();
+                let pids: Vec<u32> = bucket.items.iter().map(|p| p.pid).collect();
+                rows.push(ProcessRow::GroupHeader {
+                    key: bucket.key,
+                    name: bucket.name,
+                    exe_path: bucket.exe_path,
+                    pids,
+                    count,
+                    total_cpu: bucket.total_cpu.clamp(0.0, 100.0),
+                    total_mem: bucket.total_mem,
+                    total_read: bucket.total_read,
+                    total_write: bucket.total_write,
+                    primary_pid,
+                    status,
+                    expanded,
+                });
+                if expanded {
+                    for item in bucket.items.into_iter() {
+                        rows.push(ProcessRow::GroupChild {
+                            proc_entry: item,
+                        });
+                    }
+                }
+            }
+        }
+        self.display_rows = rows;
+    }
+
+    fn rebuild_filtered_services(&mut self) {
+        let needle = self.global_query.trim().to_lowercase();
+        let pinned = &self.settings.pinned_services;
+        self.filtered_services = self
+            .services
+            .iter()
+            .filter(|svc| {
+                if needle.is_empty() {
+                    return true;
+                }
+                svc.display_name.to_lowercase().contains(&needle)
+                    || svc.name.to_lowercase().contains(&needle)
+                    || svc.description.to_lowercase().contains(&needle)
+                    || svc.pid.is_some_and(|p| p.to_string().contains(&needle))
+            })
+            .cloned()
+            .collect();
+        self.filtered_services.sort_by(|a, b| {
+            let a_pin = pinned.contains(&a.name.to_ascii_lowercase());
+            let b_pin = pinned.contains(&b.name.to_ascii_lowercase());
+            b_pin
+                .cmp(&a_pin)
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+        });
+    }
+
+    fn rebuild_filtered_startup(&mut self) {
+        let needle = self.global_query.trim().to_lowercase();
+        self.filtered_startup = self
+            .startup_items
+            .iter()
+            .filter(|item| {
+                if needle.is_empty() {
+                    return true;
+                }
+                item.name.to_lowercase().contains(&needle)
+                    || item.command.to_lowercase().contains(&needle)
+                    || item.location.to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect();
+    }
+
+    fn rebuild_filtered_connections(&mut self) {
+        let needle = self.global_query.trim().to_lowercase();
+        self.filtered_connections = self
+            .connections
+            .iter()
+            .filter(|conn| {
+                if needle.is_empty() {
+                    return true;
+                }
+                conn.protocol.label().to_lowercase().contains(&needle)
+                    || conn.local_addr.to_lowercase().contains(&needle)
+                    || conn.local_port.to_string().contains(&needle)
+                    || conn.remote_addr.to_lowercase().contains(&needle)
+                    || conn.remote_port.to_string().contains(&needle)
+                    || conn.state.to_lowercase().contains(&needle)
+                    || conn.pid.to_string().contains(&needle)
+                    || conn.process_name.to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect();
+    }
+
+    /// Custom frameless titlebar: `WindowControlArea::Drag` ONLY wraps empty drag spaces
+    /// so clicks on the centered search box, skin/theme toggle, and backdrop button are never swallowed.
+    fn render_top_title_bar(
+        &self,
+        window: &Window,
+        p: UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let maximized = window.is_maximized();
+
+        h_flex()
+            .w_full()
+            .h(px(42.))
+            .pl_3p5()
+            .pr_1()
+            .items_center()
+            .bg(p.shell_bg)
+            .child(
+                h_flex()
+                    .h_full()
+                    .items_center()
+                    .gap_2()
+                    .pr_3()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .size(px(22.))
+                            .rounded(px(6.))
+                            .bg(p.accent.alpha(0.18))
+                            .border_1()
+                            .border_color(p.accent.alpha(0.35))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Activity)
+                                    .size(px(13.))
+                                    .text_color(p.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("TaskPulse"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .w(px(360.))
+                    .flex_shrink_0()
+                    .child(Input::new(&self.global_search_input)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                h_flex()
+                    .h_full()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("tb-theme")
+                            .xsmall()
+                            .ghost()
+                            .icon(Icon::new(if self.is_dark {
+                                IconName::Sun
+                            } else {
+                                IconName::Moon
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_theme(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("tb-backdrop")
+                            .xsmall()
+                            .ghost()
+                            .icon(Icon::new(IconName::Layers))
+                            .label(self.backdrop_mode.label())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cycle_backdrop(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(16.))
+                            .mx_1()
+                            .bg(p.border_subtle),
+                    )
+                    .child(
+                        h_flex()
+                            .h_full()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("cap-min")
+                                    .w(px(40.))
+                                    .h(px(32.))
+                                    .rounded(px(6.))
+                                    .window_control_area(WindowControlArea::Min)
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(|_, window, _| window.minimize_window())
+                                    .child(
+                                        Icon::new(IconName::Minus)
+                                            .size(px(13.))
+                                            .text_color(p.text_secondary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("cap-max")
+                                    .w(px(40.))
+                                    .h(px(32.))
+                                    .rounded(px(6.))
+                                    .window_control_area(WindowControlArea::Max)
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(|_, window, _| window.zoom_window())
+                                    .child(
+                                        Icon::new(if maximized {
+                                            IconName::Copy
+                                        } else {
+                                            IconName::Square
+                                        })
+                                        .size(px(12.))
+                                        .text_color(p.text_secondary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("cap-close")
+                                    .w(px(40.))
+                                    .h(px(32.))
+                                    .rounded(px(6.))
+                                    .window_control_area(WindowControlArea::Close)
+                                    .hover(move |s| s.bg(p.danger.alpha(0.85)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(|_, window, _| window.remove_window())
+                                    .child(
+                                        Icon::new(IconName::X)
+                                            .size(px(13.))
+                                            .text_color(p.text_secondary),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_top_nav_bar(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .h(px(38.))
+            .px_3p5()
+            .bg(p.shell_bg)
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .items_center()
+            .justify_between()
+            .child(
+                h_flex()
+                    .h_full()
+                    .items_center()
+                    .gap_1()
+                    .children(MonitorTab::all().into_iter().map(|tab| {
+                        let active = self.active_tab == tab;
+                        div()
+                            .id(("top-tab", tab as usize))
+                            .relative()
+                            .h_full()
+                            .px_2p5()
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .rounded_t(px(6.))
+                            .hover(move |s| s.bg(p.surface.alpha(0.55)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_tab(tab, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active {
+                                        p.text_primary
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .child(tab.label()),
+                            )
+                            .when(active, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_2()
+                                        .right_2()
+                                        .h(px(2.))
+                                        .rounded_full()
+                                        .bg(p.accent),
+                                )
+                            })
+                    })),
+            )
+            .child(self.render_tab_quick_actions(p, cx))
+    }
+
+    fn render_tab_quick_actions(&self, p: UiPalette, cx: &mut Context<Self>) -> AnyElement {
+        match self.active_tab {
+            MonitorTab::Processes => h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    Button::new("qa-grouped")
+                        .xsmall()
+                        .with_variant(if self.grouped_view {
+                            gpui_kit::component::button::ButtonVariant::Primary
+                        } else {
+                            gpui_kit::component::button::ButtonVariant::Ghost
+                        })
+                        .icon(Icon::new(IconName::Layers))
+                        .label(if self.grouped_view { "Agrupado" } else { "Lista" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_grouped_view(cx);
+                        })),
+                )
+                .child(
+                    Button::new("qa-active")
+                        .xsmall()
+                        .with_variant(if self.active_only {
+                            gpui_kit::component::button::ButtonVariant::Primary
+                        } else {
+                            gpui_kit::component::button::ButtonVariant::Ghost
+                        })
+                        .label("Solo activos")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_active_only(cx);
+                        })),
+                )
+                .child(
+                    Button::new("qa-pc-panel")
+                        .xsmall()
+                        .with_variant(if self.show_pc_panel {
+                            gpui_kit::component::button::ButtonVariant::Secondary
+                        } else {
+                            gpui_kit::component::button::ButtonVariant::Ghost
+                        })
+                        .icon(Icon::new(IconName::PanelRight))
+                        .label("Este PC")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_pc_panel(cx);
+                        })),
+                )
+                .into_any_element(),
+            MonitorTab::Services => {
+                let has_sel = self.selected_service.is_some();
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(has_sel, |row| {
+                        row.child(
+                            Button::new("qa-svc-start")
+                                .xsmall()
+                                .secondary()
+                                .icon(Icon::new(IconName::Play))
+                                .label("Iniciar")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.control_selected_service("start", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("qa-svc-stop")
+                                .xsmall()
+                                .secondary()
+                                .icon(Icon::new(IconName::Square))
+                                .label("Detener")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.control_selected_service("stop", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("qa-svc-restart")
+                                .xsmall()
+                                .secondary()
+                                .icon(Icon::new(IconName::RotateCw))
+                                .label("Reiniciar")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.control_selected_service("restart", cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("qa-svc-refresh")
+                            .xsmall()
+                            .ghost()
+                            .icon(Icon::new(IconName::RefreshCw))
+                            .label("Actualizar")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_services(cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
+            MonitorTab::Startup => Button::new("qa-startup-refresh")
+                .xsmall()
+                .ghost()
+                .icon(Icon::new(IconName::RefreshCw))
+                .label("Actualizar")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_startup(cx);
+                }))
+                .into_any_element(),
+            MonitorTab::Connections => Button::new("qa-conn-refresh")
+                .xsmall()
+                .ghost()
+                .icon(Icon::new(IconName::RefreshCw))
+                .label("Actualizar")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_connections(cx);
+                }))
+                .into_any_element(),
+            _ => div().text_xs().text_color(p.text_muted).child(self.snapshot.host_name.clone()).into_any_element(),
+        }
+    }
+
+    fn render_status_bar(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let perf = &self.snapshot.perf;
+        let threads = if perf.thread_count > 0 {
+            perf.thread_count.to_string()
+        } else {
+            "—".to_string()
+        };
+        let handles = if perf.handle_count > 0 {
+            perf.handle_count.to_string()
+        } else {
+            "—".to_string()
+        };
+
+        h_flex()
+            .w_full()
+            .h(px(26.))
+            .px_3p5()
+            .bg(p.shell_bg)
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .font_features(tabular_nums())
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_4()
+                    .text_color(p.text_muted)
+                    .child("TaskPulse v0.1.0 · Suite Pulse · MIT")
+                    .child(format!("Subprocesos {threads}"))
+                    .child(format!("Identificadores {handles}"))
+                    .child(format!("En caché {}", format_bytes(perf.system_cache_bytes)))
+                    .child(format!("Bloque paginado {}", format_bytes(perf.kernel_paged_bytes)))
+                    .child(format!("Tiempo activo {}", format_uptime(self.snapshot.uptime_secs))),
+            )
+            .child(
+                h_flex()
+                    .id("sb-live-pill")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .hover(move |s| s.bg(p.surface_hover))
+                    .cursor_pointer()
+                    .items_center()
+                    .gap_1p5()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_pause(cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if self.paused { p.warning } else { p.accent }),
+                    )
+                    .child(
+                        div()
+                            .text_color(p.text_secondary)
+                            .child(if self.paused {
+                                "Actualizaciones en pausa"
+                            } else {
+                                "Actualizando en vivo"
+                            }),
+                    ),
+            )
+    }
+}
+
+impl Render for MonitorView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.paused
+            && self.settings.smooth_60fps
+            && matches!(
+                self.active_tab,
+                MonitorTab::Processes | MonitorTab::Performance | MonitorTab::History
+            )
+        {
+            window.request_animation_frame();
+        }
+
+        let p = self.palette();
+        let viewport = window.viewport_size();
+
+        v_flex()
+            .relative()
+            .size_full()
+            .bg(p.shell_bg)
+            .text_color(p.text_primary)
+            .child(self.render_top_title_bar(window, p, cx))
+            .child(self.render_top_nav_bar(p, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .bg(p.canvas_bg)
+                    .overflow_hidden()
+                    .child(match self.active_tab {
+                        MonitorTab::Processes => {
+                            self.render_processes(p, cx).into_any_element()
+                        }
+                        MonitorTab::Performance => {
+                            self.render_performance(p, cx).into_any_element()
+                        }
+                        MonitorTab::Services => {
+                            self.render_services(p, cx).into_any_element()
+                        }
+                        MonitorTab::Startup => self.render_startup(p, cx).into_any_element(),
+                        MonitorTab::Connections => {
+                            self.render_connections(p, cx).into_any_element()
+                        }
+                        MonitorTab::FileLocks => {
+                            self.render_file_locks(p, cx).into_any_element()
+                        }
+                        MonitorTab::History => self.render_history(p, cx).into_any_element(),
+                        MonitorTab::Components => {
+                            self.render_components(p, cx).into_any_element()
+                        }
+                        MonitorTab::Settings => self.render_settings(p, cx).into_any_element(),
+                        MonitorTab::About => self.render_about(p, cx).into_any_element(),
+                    }),
+            )
+            .when(self.settings.show_status_bar, |root| {
+                root.child(self.render_status_bar(p, cx))
+            })
+            .when_some(self.context_menu.as_ref(), |root, menu| {
+                root.child(self.render_context_menu_overlay(menu, viewport, p, cx))
+            })
+            .when_some(self.service_context_menu.as_ref(), |root, menu| {
+                root.child(self.render_service_context_menu_overlay(menu, viewport, p, cx))
+            })
+    }
+}
+
+fn build_process_name_map(processes: &[ProcessEntry]) -> HashMap<u32, String> {
+    processes
+        .iter()
+        .map(|p| (p.pid, p.name.clone()))
+        .collect()
+}

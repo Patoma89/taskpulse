@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="es" data-skin="cyan">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TaskPulse v0.1.0 — Monitor de Sistema y Administrador de Tareas (Suite Pulse)</title>
+    <meta
+      name="description"
+      content="Administrador de tareas y monitor de sistema nativo para Windows 10/11 x64 escrito en Rust + GPUI. 100% MIT clean-room, DXGI, Win32 Restart Manager, SCM y 0% telemetría."
+    />
+    <style>
+      :root,
+      [data-skin="cyan"] {
+        --bg: #080b11;
+        --bg-card: rgba(17, 22, 34, 0.88);
+        --border: rgba(34, 211, 238, 0.18);
+        --text: #f4f4f5;
+        --muted: #9ca3af;
+        --accent: #22d3ee;
+        --accent-2: #34d399;
+        --accent-soft: rgba(34, 211, 238, 0.14);
+        --glow-1: rgba(6, 182, 212, 0.20);
+        --glow-2: rgba(16, 185, 129, 0.13);
+        --btn-fg: #041318;
+      }
+
+      [data-skin="ember"] {
+        --bg: #0b080a;
+        --bg-card: rgba(24, 15, 19, 0.88);
+        --border: rgba(251, 113, 133, 0.18);
+        --accent: #fb7185;
+        --accent-2: #f59e0b;
+        --accent-soft: rgba(244, 63, 94, 0.16);
+        --glow-1: rgba(244, 63, 94, 0.22);
+        --glow-2: rgba(245, 158, 11, 0.14);
+        --btn-fg: #ffffff;
+      }
+
+      [data-skin="matrix"] {
+        --bg: #050a07;
+        --bg-card: rgba(11, 23, 15, 0.88);
+        --border: rgba(74, 222, 128, 0.18);
+        --accent: #4ade80;
+        --accent-2: #10b981;
+        --accent-soft: rgba(34, 197, 94, 0.16);
+        --glow-1: rgba(34, 197, 94, 0.22);
+        --glow-2: rgba(16, 185, 129, 0.12);
+        --btn-fg: #04180b;
+      }
+
+      [data-skin="blurple"] {
+        --bg: #090a14;
+        --bg-card: rgba(20, 22, 42, 0.88);
+        --border: rgba(129, 140, 248, 0.18);
+        --accent: #818cf8;
+        --accent-2: #c084fc;
+        --accent-soft: rgba(99, 102, 241, 0.18);
+        --glow-1: rgba(99, 102, 241, 0.24);
+        --glow-2: rgba(192, 132, 252, 0.14);
+        --btn-fg: #ffffff;
+      }
+
+      [data-skin="oled"] {
+        --bg: #000000;
+        --bg-card: rgba(14, 14, 17, 0.94);
+        --border: rgba(255, 255, 255, 0.14);
+        --accent: #f4f4f5;
+        --accent-2: #a1a1aa;
+        --accent-soft: rgba(255, 255, 255, 0.10);
+        --glow-1: rgba(255, 255, 255, 0.07);
+        --glow-2: rgba(161, 161, 170, 0.05);
+        --btn-fg: #09090b;
+      }
+
+      * { box-sizing: border-box; }
+      html { scroll-behavior: smooth; }
+
+      body {
+        margin: 0;
+        font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+        background-color: var(--bg);
+        color: var(--text);
+        background-image:
+          radial-gradient(circle at 14% 0%, var(--glow-1), transparent 42%),
+          radial-gradient(circle at 86% 10%, var(--glow-2), transparent 36%);
+        min-height: 100vh;
+        line-height: 1.55;
+      }
+
+      a { color: inherit; text-decoration: none; }
+
+      .wrap {
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 24px 20px 64px;
+      }
+
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        flex-wrap: wrap;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        font-weight: 700;
+        font-size: 18px;
+      }
+
+      .brand-badge {
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+        background: var(--accent-soft);
+        border: 1px solid var(--border);
+        display: grid;
+        place-items: center;
+        color: var(--accent);
+      }
+
+      .nav-right {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+
+      .skins {
+        display: inline-flex;
+        gap: 4px;
+        padding: 4px;
+        border-radius: 999px;
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+      }
+
+      .skin-btn {
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        padding: 5px 11px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: 150ms ease;
+      }
+
+      .skin-btn.active,
+      .skin-btn:hover {
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+
+      .pill-link {
+        padding: 7px 13px;
+        border-radius: 8px;
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--text);
+        transition: 150ms ease;
+      }
+
+      .pill-link:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+
+      .hero {
+        padding: 48px 0 36px;
+        display: grid;
+        grid-template-columns: 1.15fr 0.85fr;
+        gap: 28px;
+        align-items: center;
+      }
+
+      @media (max-width: 880px) {
+        .hero { grid-template-columns: 1fr; }
+      }
+
+      .kicker {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px 12px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        border: 1px solid var(--border);
+        color: var(--accent);
+        font-size: 12px;
+        font-weight: 600;
+        margin-bottom: 14px;
+      }
+
+      h1 {
+        margin: 0 0 14px;
+        font-size: clamp(32px, 4.5vw, 48px);
+        line-height: 1.12;
+        letter-spacing: -0.02em;
+      }
+
+      .subtitle {
+        color: var(--muted);
+        font-size: 16px;
+        margin: 0 0 24px;
+        max-width: 58ch;
+      }
+
+      .cta-row {
+        display: flex;
+        gap: 12px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        background: var(--accent);
+        color: var(--btn-fg);
+        font-weight: 700;
+        font-size: 14px;
+        padding: 12px 20px;
+        border-radius: 10px;
+        transition: transform 120ms ease, opacity 120ms ease;
+      }
+
+      .btn-primary:hover { transform: translateY(-1px); opacity: 0.94; }
+
+      .btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: var(--bg-card);
+        color: var(--text);
+        border: 1px solid var(--border);
+        font-weight: 600;
+        font-size: 14px;
+        padding: 12px 18px;
+        border-radius: 10px;
+      }
+
+      .btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
+
+      .meta-strip {
+        margin-top: 16px;
+        font-size: 12px;
+        color: var(--muted);
+        display: flex;
+        gap: 14px;
+        flex-wrap: wrap;
+      }
+
+      .preview-card {
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 18px;
+        box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+      }
+
+      .preview-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 12px;
+        color: var(--muted);
+        padding-bottom: 12px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      }
+
+      .tabs-mini {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin: 12px 0;
+      }
+
+      .tab-chip {
+        font-size: 11px;
+        padding: 4px 9px;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.04);
+        color: var(--muted);
+      }
+
+      .tab-chip.on {
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      .metric-bars {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 10px;
+      }
+
+      .m-box {
+        padding: 10px 12px;
+        border-radius: 9px;
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+      }
+
+      .m-label { font-size: 11px; color: var(--muted); }
+      .m-val { font-size: 18px; font-weight: 700; margin-top: 2px; color: var(--text); }
+
+      .section-title {
+        margin: 34px 0 14px;
+        font-size: 20px;
+        font-weight: 700;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+        gap: 14px;
+      }
+
+      .card {
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 18px;
+      }
+
+      .card h3 {
+        margin: 0 0 6px;
+        font-size: 15px;
+        color: var(--text);
+      }
+
+      .card p {
+        margin: 0;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .footer {
+        margin-top: 48px;
+        padding-top: 20px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .footer-links {
+        display: flex;
+        gap: 16px;
+        flex-wrap: wrap;
+      }
+
+      .footer-links a:hover { color: var(--accent); }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-badge">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          </div>
+          <span>TaskPulse</span>
+          <span style="font-size:12px;color:var(--muted);font-weight:500;">Suite Pulse</span>
+        </div>
+        <div class="nav-right">
+          <div class="skins" aria-label="Selector de skin">
+            <button class="skin-btn active" data-set-skin="cyan">Cyan</button>
+            <button class="skin-btn" data-set-skin="ember">Ember</button>
+            <button class="skin-btn" data-set-skin="matrix">Matrix</button>
+            <button class="skin-btn" data-set-skin="blurple">Blurple</button>
+            <button class="skin-btn" data-set-skin="oled">OLED</button>
+          </div>
+          <a class="pill-link" href="https://patoma89.github.io/">App Center</a>
+          <a class="pill-link" href="https://github.com/Patoma89/taskpulse">GitHub</a>
+        </div>
+      </header>
+
+      <section class="hero">
+        <div>
+          <div class="kicker">Suite Pulse · Rust + GPUI · 100% Clean-Room MIT</div>
+          <h1>Monitor de sistema y administrador de tareas nativo para Windows.</h1>
+          <p class="subtitle">
+            Telemetría acelerada por GPU a 60 FPS, agrupación de procesos con menú contextual completo,
+            servicios Win32 SCM, Restart Manager para archivos bloqueados, historial escalonado de 15 min
+            y reglas automáticas. Cero telemetría externa.
+          </p>
+          <div class="cta-row">
+            <a
+              class="btn-primary"
+              href="https://github.com/Patoma89/taskpulse/releases/download/v0.1.0/TaskPulse-v0.1.0-portable-win64.exe"
+            >
+              Descargar Portable v0.1.0 (Windows x64)
+            </a>
+            <a class="btn-secondary" href="https://github.com/Patoma89/taskpulse/releases">
+              Ver Releases
+            </a>
+          </div>
+          <div class="meta-strip">
+            <span>Windows 10 / 11 x64</span>
+            <span>•</span>
+            <span>Mica Alt / Acrylic / Claro / Oscuro</span>
+            <span>•</span>
+            <span>Licencia MIT (0% telemetría)</span>
+          </div>
+        </div>
+
+        <div class="preview-card">
+          <div class="preview-head">
+            <span>TaskPulse v0.1.0 · En vivo</span>
+            <span>WinUI 3 Fluent · GPUI</span>
+          </div>
+          <div class="tabs-mini">
+            <span class="tab-chip on">Procesos</span>
+            <span class="tab-chip">Rendimiento</span>
+            <span class="tab-chip">Servicios</span>
+            <span class="tab-chip">Inicio</span>
+            <span class="tab-chip">Conexiones</span>
+            <span class="tab-chip">Archivos en uso</span>
+            <span class="tab-chip">Historial</span>
+            <span class="tab-chip">Componentes</span>
+            <span class="tab-chip">Configuración</span>
+          </div>
+          <div class="metric-bars">
+            <div class="m-box">
+              <div class="m-label">CPU</div>
+              <div class="m-val">Curvas 60 FPS + Núcleos</div>
+            </div>
+            <div class="m-box">
+              <div class="m-label">GPU DXGI</div>
+              <div class="m-val">VRAM + Gráficos</div>
+            </div>
+            <div class="m-box">
+              <div class="m-label">Win32 Inspector</div>
+              <div class="m-val">Token · Firma · Árbol</div>
+            </div>
+            <div class="m-box">
+              <div class="m-label">Restart Manager</div>
+              <div class="m-val">Archivos bloqueados</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <h2 class="section-title">Todo lo que incluye TaskPulse</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>Procesos e Inspector Win32</h3>
+          <p>
+            Agrupación inteligente, iconos nativos, clic derecho con finalizar árbol, suspender/reanudar hilos,
+            modo de eficiencia EcoQoS, prioridad y panel lateral con firma PE, integridad, usuario y padre clicable.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Servicios SCM e Inicio</h3>
+          <p>
+            Inicia, detiene, reinicia o cambia el tipo de inicio de servicios (incluido inicio retrasado),
+            ancla favoritos arriba, guarda notas y gestiona el arranque en Registro.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Historial multi-métrica escalonado</h3>
+          <p>
+            Gráfico temporal de CPU, Memoria, Disco, Red (MB/s o Mbps) y GPU con eje derecho superpuesto,
+            minimapa de 1/5/15 min y procesos más recientes con línea de tendencia.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Archivos en uso y Reglas</h3>
+          <p>
+            Identifica qué proceso bloquea cualquier archivo mediante Windows Restart Manager y crea reglas
+            automáticas de prioridad o eficiencia por ejecutable.
+          </p>
+        </div>
+      </div>
+
+      <footer class="footer">
+        <div>© 2026 Patoma89 · Suite Pulse · Licencia MIT</div>
+        <div class="footer-links">
+          <a href="https://patoma89.github.io/">App Center</a>
+          <a href="https://github.com/Patoma89/taskpulse">GitHub</a>
+          <a href="https://discord.gg/patoma89">Discord</a>
+          <a href="https://youtube.com/@patoma89">YouTube</a>
+          <a href="https://twitch.tv/patoma89">Twitch</a>
+        </div>
+      </footer>
+    </div>
+
+    <script>
+      const root = document.documentElement;
+      document.querySelectorAll('[data-set-skin]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const skin = btn.getAttribute('data-set-skin');
+          root.setAttribute('data-skin', skin);
+          document.querySelectorAll('[data-set-skin]').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+        });
+      });
+    </script>
+  </body>
+</html>

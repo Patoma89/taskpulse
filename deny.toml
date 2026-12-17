@@ -1,0 +1,24 @@
+# cargo-deny configuration: strictly permit permissive licenses and block copyleft.
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+    # Guard against accidental AGPL/GPL dependencies if added in the future.
+]
