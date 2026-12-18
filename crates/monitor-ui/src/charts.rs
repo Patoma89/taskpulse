@@ -17,6 +17,7 @@ pub fn smooth_area_chart(
     scroll_phase: f32,
     interactive_hover: bool,
 ) -> impl IntoElement {
+    let smooth = scroll_phase >= 0.0;
     let phase = scroll_phase.clamp(0.0, 1.0);
 
     canvas(
@@ -46,6 +47,15 @@ pub fn smooth_area_chart(
                             window.paint_path(path, grid_color);
                         }
                     }
+                    for step in 1..6 {
+                        let x = left + w * (step as f32 / 6.0);
+                        let mut vline = PathBuilder::stroke(px(1.));
+                        vline.move_to(point(x, top + pad_top));
+                        vline.line_to(point(x, bottom - pad_bottom));
+                        if let Ok(path) = vline.build() {
+                            window.paint_path(path, grid_color.alpha(0.65));
+                        }
+                    }
                 }
 
                 let safe_max = max_val.max(1.0);
@@ -58,7 +68,7 @@ pub fn smooth_area_chart(
                 }
 
                 let count = series.len();
-                let points: Vec<Point<Pixels>> = if count >= 3 && phase > 0.0 {
+                let points: Vec<Point<Pixels>> = if count >= 3 && smooth {
                     // 60 FPS continuous sub-pixel horizontal glide between 1-second samples.
                     let intervals = (count - 2) as f32;
                     let step_w = w / intervals;
@@ -126,14 +136,14 @@ pub fn smooth_area_chart(
                 if let Ok(fill_path) = area.build() {
                     let gradient = linear_gradient(
                         180.0,
-                        linear_color_stop(color.alpha(0.34), 0.0),
-                        linear_color_stop(color.alpha(0.0), 1.0),
+                        linear_color_stop(color.alpha(0.18), 0.0),
+                        linear_color_stop(color.alpha(0.02), 1.0),
                     );
                     window.paint_path(fill_path, gradient);
                 }
 
                 if let Ok(glow_path) = glow_stroke.build() {
-                    window.paint_path(glow_path, color.alpha(0.18));
+                    window.paint_path(glow_path, color.alpha(0.09));
                 }
 
                 if let Ok(stroke_path) = stroke.build() {
@@ -246,8 +256,8 @@ pub fn normalize_rates(rates: &[f64], min_ceiling: f64) -> (Vec<f32>, f64) {
     (normalized, peak)
 }
 
-/// Stepped square-wave timeline chart with gridlines, gradient primary fill,
-/// optional secondary right-axis overlay curve, and hover vertical crosshair.
+/// Smooth 60 FPS scrolling timeline chart with gridlines, gradient primary fill,
+/// optional secondary right-axis overlay curve, live beacon, and hover crosshair.
 #[allow(clippy::too_many_arguments)]
 pub fn stepped_history_chart(
     primary: Vec<f32>,
@@ -257,7 +267,12 @@ pub fn stepped_history_chart(
     grid_color: Hsla,
     show_grid: bool,
     interactive_hover: bool,
+    window_slots: usize,
+    scroll_phase: f32,
 ) -> impl IntoElement {
+    let smooth = scroll_phase >= 0.0;
+    let phase = scroll_phase.clamp(0.0, 1.0);
+
     canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _| {
@@ -273,6 +288,7 @@ pub fn stepped_history_chart(
             let pad_top = px(6.);
             let pad_bottom = px(4.);
             let plot_h = (h - pad_top - pad_bottom).max(px(1.));
+            let baseline = bottom - pad_bottom;
 
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 if show_grid {
@@ -289,7 +305,7 @@ pub fn stepped_history_chart(
                         let x = left + w * (step as f32 / 8.0);
                         let mut vline = PathBuilder::stroke(px(1.));
                         vline.move_to(point(x, top + pad_top));
-                        vline.line_to(point(x, bottom - pad_bottom));
+                        vline.line_to(point(x, baseline));
                         if let Ok(path) = vline.build() {
                             window.paint_path(path, grid_color.alpha(0.55));
                         }
@@ -304,54 +320,17 @@ pub fn stepped_history_chart(
                     series.insert(0, series[0]);
                 }
 
-                let count = series.len();
-                let mut pts = Vec::with_capacity(count);
-                for (i, val) in series.iter().enumerate() {
-                    let xr = i as f32 / (count - 1) as f32;
-                    let yr = (*val / safe_max).clamp(0.0, 1.0);
-                    pts.push(point(left + w * xr, bottom - pad_bottom - plot_h * yr));
-                }
-
-                let mut area = PathBuilder::fill();
-                let mut glow = PathBuilder::stroke(px(3.2));
-                let mut stroke = PathBuilder::stroke(px(1.5));
-
-                let first = pts[0];
-                area.move_to(point(first.x, bottom - pad_bottom));
-                area.line_to(first);
-                glow.move_to(first);
-                stroke.move_to(first);
-
-                for pair in pts.windows(2) {
-                    let p0 = pair[0];
-                    let p1 = pair[1];
-                    let corner = point(p1.x, p0.y);
-                    area.line_to(corner);
-                    area.line_to(p1);
-                    glow.line_to(corner);
-                    glow.line_to(p1);
-                    stroke.line_to(corner);
-                    stroke.line_to(p1);
-                }
-
-                let last = *pts.last().expect("pts has >= 2");
-                area.line_to(point(last.x, bottom - pad_bottom));
-                area.line_to(point(first.x, bottom - pad_bottom));
-
-                if let Ok(fill_path) = area.build() {
-                    let gradient = linear_gradient(
-                        180.0,
-                        linear_color_stop(primary_color.alpha(0.28), 0.0),
-                        linear_color_stop(primary_color.alpha(0.02), 1.0),
-                    );
-                    window.paint_path(fill_path, gradient);
-                }
-                if let Ok(glow_path) = glow.build() {
-                    window.paint_path(glow_path, primary_color.alpha(0.14));
-                }
-                if let Ok(stroke_path) = stroke.build() {
-                    window.paint_path(stroke_path, primary_color);
-                }
+                let pri_pts = build_history_points(
+                    &series,
+                    safe_max,
+                    left,
+                    w,
+                    bottom,
+                    pad_bottom,
+                    plot_h,
+                    window_slots,
+                    scroll_phase,
+                );
 
                 if let Some((mut sec_series, sec_max, sec_color)) = secondary {
                     if sec_series.len() == 1 {
@@ -359,41 +338,83 @@ pub fn stepped_history_chart(
                     }
                     if sec_series.len() >= 2 {
                         let safe_sec_max = sec_max.max(0.001);
-                        let scount = sec_series.len();
-                        let mut sec_stroke = PathBuilder::stroke(px(1.35));
-                        let first_sec = point(
+                        let sec_pts = build_history_points(
+                            &sec_series,
+                            safe_sec_max,
                             left,
-                            bottom
-                                - pad_bottom
-                                - plot_h * (sec_series[0] / safe_sec_max).clamp(0.0, 1.0),
+                            w,
+                            bottom,
+                            pad_bottom,
+                            plot_h,
+                            window_slots,
+                            scroll_phase,
                         );
-                        sec_stroke.move_to(first_sec);
-                        let mut prev_y = first_sec.y;
-                        for (i, val) in sec_series.iter().enumerate().skip(1) {
-                            let xr = i as f32 / (scount - 1) as f32;
-                            let yr = (*val / safe_sec_max).clamp(0.0, 1.0);
-                            let nx = left + w * xr;
-                            let ny = bottom - pad_bottom - plot_h * yr;
-                            sec_stroke.line_to(point(nx, prev_y));
-                            sec_stroke.line_to(point(nx, ny));
-                            prev_y = ny;
-                        }
-                        if let Ok(sec_path) = sec_stroke.build() {
-                            window.paint_path(sec_path, sec_color.alpha(0.92));
-                        }
+                        paint_smooth_curve(
+                            &sec_pts,
+                            baseline,
+                            sec_color.alpha(0.92),
+                            1.35,
+                            0.08,
+                            window,
+                        );
                     }
+                }
+
+                paint_smooth_curve(&pri_pts, baseline, primary_color, 1.8, 0.24, window);
+
+                if smooth && let Some(&last) = pri_pts.last() {
+                    let pulse = 0.5 + 0.5 * (phase * std::f32::consts::TAU).sin();
+                    let dot_size = px(6.);
+                    let halo_size = dot_size * (1.65 + pulse * 0.55);
+                    let halo_half = halo_size * 0.5;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(last.x - halo_half, last.y - halo_half),
+                                size(halo_size, halo_size),
+                            ),
+                            primary_color.alpha(0.16 + pulse * 0.12),
+                        )
+                        .corner_radii(halo_half),
+                    );
+                    let half = dot_size * 0.5;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(point(last.x - half, last.y - half), size(dot_size, dot_size)),
+                            primary_color,
+                        )
+                        .corner_radii(half),
+                    );
+                    let core = dot_size * 0.42;
+                    let core_half = core * 0.5;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(last.x - core_half, last.y - core_half),
+                                size(core, core),
+                            ),
+                            hsla(0., 0., 1., 0.88),
+                        )
+                        .corner_radii(core_half),
+                    );
                 }
 
                 if interactive_hover {
                     let mouse = window.mouse_position();
                     if bounds.contains(&mouse) {
-                        let rx = ((mouse.x - left) / w).clamp(0.0, 1.0);
-                        let idx = ((rx * (count - 1) as f32).round() as usize).min(count - 1);
-                        let pt = pts[idx];
+                        let pt = pri_pts
+                            .iter()
+                            .copied()
+                            .min_by(|a, b| {
+                                let da = if a.x >= mouse.x { a.x - mouse.x } else { mouse.x - a.x };
+                                let db = if b.x >= mouse.x { b.x - mouse.x } else { mouse.x - b.x };
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .unwrap_or(pri_pts[0]);
 
                         let mut guide = PathBuilder::stroke(px(1.));
                         guide.move_to(point(pt.x, top + pad_top));
-                        guide.line_to(point(pt.x, bottom - pad_bottom));
+                        guide.line_to(point(pt.x, baseline));
                         if let Ok(guide_path) = guide.build() {
                             window.paint_path(guide_path, primary_color.alpha(0.45));
                         }
@@ -410,6 +431,52 @@ pub fn stepped_history_chart(
         },
     )
     .size_full()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_history_points(
+    series: &[f32],
+    safe_max: f32,
+    left: Pixels,
+    w: Pixels,
+    bottom: Pixels,
+    pad_bottom: Pixels,
+    plot_h: Pixels,
+    window_slots: usize,
+    scroll_phase: f32,
+) -> Vec<Point<Pixels>> {
+    let count = series.len();
+    let total_slots = window_slots.max(count).max(2);
+    let step_w = w / (total_slots - 1) as f32;
+    let smooth = scroll_phase >= 0.0;
+    let phase = scroll_phase.clamp(0.0, 1.0);
+
+    let mut pts = Vec::with_capacity(count);
+    if smooth && count >= 3 {
+        let ease = 1.0 - (1.0 - phase).powi(3);
+        let prev_val = series[count - 2];
+        let curr_val = series[count - 1];
+        let interpolated_last = prev_val + (curr_val - prev_val) * ease;
+
+        for (i, val) in series.iter().enumerate() {
+            let (x, y_val) = if i == count - 1 {
+                (left + w, interpolated_last)
+            } else {
+                let dist_from_prev = (count - 2 - i) as f32;
+                (left + w - step_w * (dist_from_prev + phase), *val)
+            };
+            let yr = (y_val / safe_max).clamp(0.0, 1.0);
+            pts.push(point(x, bottom - pad_bottom - plot_h * yr));
+        }
+    } else {
+        for (i, val) in series.iter().enumerate() {
+            let dist_from_end = (count - 1 - i) as f32;
+            let x = left + w - step_w * dist_from_end;
+            let yr = (*val / safe_max).clamp(0.0, 1.0);
+            pts.push(point(x, bottom - pad_bottom - plot_h * yr));
+        }
+    }
+    pts
 }
 
 /// Compact inline sparkline used in the History minimap and "Tendencia" process cells.
@@ -470,6 +537,187 @@ pub fn mini_sparkline(samples: Vec<f32>, max_val: f32, color: Hsla) -> impl Into
                 if let Ok(stroke_path) = stroke.build() {
                     window.paint_path(stroke_path, color);
                 }
+            });
+        },
+    )
+    .size_full()
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn build_smooth_points(
+    samples: &[f32],
+    safe_max: f32,
+    left: Pixels,
+    w: Pixels,
+    bottom: Pixels,
+    pad_bottom: Pixels,
+    plot_h: Pixels,
+    scroll_phase: f32,
+) -> Vec<Point<Pixels>> {
+    let smooth = scroll_phase >= 0.0;
+    let phase = scroll_phase.clamp(0.0, 1.0);
+    let mut series = samples.to_vec();
+    if series.is_empty() {
+        series.extend([0.0, 0.0]);
+    } else if series.len() == 1 {
+        series.insert(0, series[0]);
+    }
+    let count = series.len();
+    if count >= 3 && smooth {
+        let intervals = (count - 2) as f32;
+        let step_w = w / intervals;
+        let ease = 1.0 - (1.0 - phase).powi(3);
+        let prev_val = series[count - 2];
+        let curr_val = series[count - 1];
+        let interpolated_last = prev_val + (curr_val - prev_val) * ease;
+
+        let mut pts = Vec::with_capacity(count);
+        for (i, val) in series.iter().enumerate() {
+            let y_val = if i == count - 1 { interpolated_last } else { *val };
+            let x = if i == count - 1 {
+                left + w
+            } else {
+                left + step_w * (i as f32 - phase)
+            };
+            let y_ratio = (y_val / safe_max).clamp(0.0, 1.0);
+            pts.push(point(x, bottom - pad_bottom - plot_h * y_ratio));
+        }
+        pts
+    } else {
+        series
+            .iter()
+            .enumerate()
+            .map(|(i, val)| {
+                let x_ratio = i as f32 / (count - 1) as f32;
+                let y_ratio = (*val / safe_max).clamp(0.0, 1.0);
+                point(left + w * x_ratio, bottom - pad_bottom - plot_h * y_ratio)
+            })
+            .collect()
+    }
+}
+
+fn paint_smooth_curve(
+    points: &[Point<Pixels>],
+    bottom: Pixels,
+    color: Hsla,
+    stroke_width: f32,
+    fill_alpha_top: f32,
+    window: &mut gpui_kit::Window,
+) {
+    let mut glow_stroke = PathBuilder::stroke(px(stroke_width * 3.0));
+    let mut stroke = PathBuilder::stroke(px(stroke_width));
+    let mut area = PathBuilder::fill();
+
+    let first = points[0];
+    glow_stroke.move_to(first);
+    stroke.move_to(first);
+    area.move_to(point(first.x, bottom));
+    area.line_to(first);
+
+    for pair in points.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        let mid_x = (p0.x + p1.x) * 0.5;
+        let ctrl_a = point(mid_x, p0.y);
+        let ctrl_b = point(mid_x, p1.y);
+        glow_stroke.cubic_bezier_to(p1, ctrl_a, ctrl_b);
+        stroke.cubic_bezier_to(p1, ctrl_a, ctrl_b);
+        area.cubic_bezier_to(p1, ctrl_a, ctrl_b);
+    }
+
+    let last = *points.last().expect("points has >= 2 items");
+    area.line_to(point(last.x, bottom));
+    area.line_to(point(first.x, bottom));
+
+    if fill_alpha_top > 0.0
+        && let Ok(fill_path) = area.build()
+    {
+        let gradient = linear_gradient(
+            180.0,
+            linear_color_stop(color.alpha(fill_alpha_top), 0.0),
+            linear_color_stop(color.alpha(0.015), 1.0),
+        );
+        window.paint_path(fill_path, gradient);
+    }
+    if let Ok(glow_path) = glow_stroke.build() {
+        window.paint_path(glow_path, color.alpha(0.08));
+    }
+    if let Ok(stroke_path) = stroke.build() {
+        window.paint_path(stroke_path, color);
+    }
+}
+
+/// Dual-series smooth area chart for Disk (read/write) and Network (rx/tx) telemetry.
+#[allow(clippy::too_many_arguments)]
+pub fn smooth_dual_area_chart(
+    primary: Vec<f32>,
+    secondary: Vec<f32>,
+    max_val: f32,
+    primary_color: Hsla,
+    secondary_color: Hsla,
+    grid_color: Hsla,
+    show_grid: bool,
+    stroke_width: f32,
+    scroll_phase: f32,
+) -> impl IntoElement {
+    let phase = scroll_phase;
+
+    canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window, _| {
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            if w <= px(2.) || h <= px(2.) {
+                return;
+            }
+
+            let left = bounds.origin.x;
+            let top = bounds.origin.y;
+            let bottom = top + h;
+            let pad_top = px(4.);
+            let pad_bottom = px(3.);
+            let plot_h = (h - pad_top - pad_bottom).max(px(1.));
+
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if show_grid {
+                    for frac in [0.25_f32, 0.50, 0.75] {
+                        let y = top + pad_top + plot_h * frac;
+                        let mut grid_line = PathBuilder::stroke(px(1.));
+                        grid_line.move_to(point(left, y));
+                        grid_line.line_to(point(left + w, y));
+                        if let Ok(path) = grid_line.build() {
+                            window.paint_path(path, grid_color);
+                        }
+                    }
+                    for step in 1..6 {
+                        let x = left + w * (step as f32 / 6.0);
+                        let mut vline = PathBuilder::stroke(px(1.));
+                        vline.move_to(point(x, top + pad_top));
+                        vline.line_to(point(x, bottom - pad_bottom));
+                        if let Ok(path) = vline.build() {
+                            window.paint_path(path, grid_color.alpha(0.65));
+                        }
+                    }
+                }
+
+                let safe_max = max_val.max(1.0);
+                let sec_pts = build_smooth_points(
+                    &secondary, safe_max, left, w, bottom, pad_bottom, plot_h, phase,
+                );
+                paint_smooth_curve(
+                    &sec_pts,
+                    bottom,
+                    secondary_color.alpha(0.75),
+                    (stroke_width - 0.3).max(1.0),
+                    0.08,
+                    window,
+                );
+
+                let pri_pts = build_smooth_points(
+                    &primary, safe_max, left, w, bottom, pad_bottom, plot_h, phase,
+                );
+                paint_smooth_curve(&pri_pts, bottom, primary_color, stroke_width, 0.18, window);
             });
         },
     )

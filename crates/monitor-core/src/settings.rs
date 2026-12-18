@@ -91,12 +91,21 @@ pub struct AppSettings {
     pub taskbar_monitor_enabled: bool,
     pub taskbar_monitor_style: String,
 
-    // Components: Thresholds (wired live into metric cells)
+    // Components: Thresholds (wired live into metric cells & Umbrales table)
     pub heat_highlighting_enabled: bool,
     pub threshold_cpu_warn: u32,
     pub threshold_cpu_crit: u32,
+    pub threshold_cpu_temp_warn: u32,
+    pub threshold_cpu_temp_crit: u32,
     pub threshold_mem_warn: u32,
     pub threshold_mem_crit: u32,
+    pub threshold_gpu_warn: u32,
+    pub threshold_gpu_crit: u32,
+    pub threshold_gpu_temp_warn: u32,
+    pub threshold_gpu_temp_crit: u32,
+    pub threshold_disk_temp_warn: u32,
+    pub threshold_disk_temp_crit: u32,
+    pub threshold_duration_secs: u32,
 
     // Rules, starred items & service annotations
     pub process_rules: Vec<ProcessRule>,
@@ -177,10 +186,19 @@ impl Default for AppSettings {
             taskbar_monitor_style: "compact".to_string(),
 
             heat_highlighting_enabled: true,
-            threshold_cpu_warn: 70,
-            threshold_cpu_crit: 90,
-            threshold_mem_warn: 75,
-            threshold_mem_crit: 90,
+            threshold_cpu_warn: 80,
+            threshold_cpu_crit: 95,
+            threshold_cpu_temp_warn: 80,
+            threshold_cpu_temp_crit: 95,
+            threshold_mem_warn: 80,
+            threshold_mem_crit: 95,
+            threshold_gpu_warn: 80,
+            threshold_gpu_crit: 95,
+            threshold_gpu_temp_warn: 80,
+            threshold_gpu_temp_crit: 95,
+            threshold_disk_temp_warn: 70,
+            threshold_disk_temp_crit: 85,
+            threshold_duration_secs: 0,
 
             process_rules: Vec::new(),
             pinned_services: Vec::new(),

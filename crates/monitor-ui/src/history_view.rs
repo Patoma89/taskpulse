@@ -78,12 +78,13 @@ impl MonitorView {
         v_flex()
             .id("history-scroll")
             .size_full()
-            .overflow_y_scroll()
             .p_4()
             .gap_3()
             .child(self.render_history_metric_bar(p, cx))
             .child(
                 v_flex()
+                    .flex_1()
+                    .min_h(px(300.))
                     .w_full()
                     .p_3p5()
                     .rounded(px(10.))
@@ -182,7 +183,8 @@ impl MonitorView {
                     .child(
                         h_flex()
                             .w_full()
-                            .h(px(260.))
+                            .flex_1()
+                            .min_h(px(220.))
                             .items_stretch()
                             .gap_1p5()
                             .child(
@@ -199,7 +201,7 @@ impl MonitorView {
                                     .children(primary.y_ticks.into_iter().map(|t| div().child(t))),
                             )
                             .child(
-                                div()
+                                v_flex()
                                     .flex_1()
                                     .h_full()
                                     .min_w_0()
@@ -216,6 +218,8 @@ impl MonitorView {
                                         p.border_subtle.alpha(0.65),
                                         self.settings.show_chart_grid,
                                         true,
+                                        window_samples,
+                                        self.scroll_phase(),
                                     )),
                             )
                             .when_some(overlay, |row, (_, ov_data)| {
@@ -288,6 +292,8 @@ impl MonitorView {
             .child(
                 v_flex()
                     .w_full()
+                    .h(px(236.))
+                    .flex_shrink_0()
                     .p_3p5()
                     .rounded(px(10.))
                     .bg(p.surface)
@@ -340,7 +346,14 @@ impl MonitorView {
                             .child(div().w(px(88.)).flex_shrink_0().flex().justify_end().child("Disco"))
                             .child(div().w(px(96.)).flex_shrink_0().pl_2().child("Estado")),
                     )
-                    .child(v_flex().w_full().children(row_elements))
+                    .child(
+                        div()
+                            .id("hist-rows-scroll")
+                            .flex_1()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(v_flex().w_full().children(row_elements)),
+                    )
                     .child(
                         h_flex()
                             .w_full()
@@ -604,7 +617,7 @@ impl MonitorView {
             .px_2p5()
             .gap_2p5()
             .rounded(px(6.))
-            .when(idx % 2 == 0, |r| r.bg(p.canvas_bg.alpha(0.32)))
+            .when(idx.is_multiple_of(2), |r| r.bg(p.canvas_bg.alpha(0.32)))
             .hover(move |s| s.bg(p.surface_hover))
             .cursor_pointer()
             .items_center()

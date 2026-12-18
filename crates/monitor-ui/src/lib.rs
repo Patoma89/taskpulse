@@ -11,6 +11,7 @@ mod processes_view;
 mod services_view;
 mod settings_view;
 mod startup_view;
+mod tray_popup;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -25,17 +26,20 @@ use gpui_kit::*;
 
 use monitor_core::format::{format_bytes, format_uptime};
 use monitor_core::{
-    AppSettings, ConnectionEntry, FileLocker, ProcessDetails, ProcessEntry, ProcessPriority,
-    ProcessRule, ServiceEntry, ServiceStartMode, SortColumn, SortOrder, StartupEntry,
-    SystemMonitor, SystemSnapshot, delete_service, export_settings_backup,
-    filter_and_sort_processes, find_file_lockers, import_settings_json, inspect_process_details,
+    AppSettings, ConnectionEntry, FileLocker, NvmeSmartInfo, PawnIoState, ProcessDetails,
+    ProcessEntry, ProcessPriority, ProcessRule, ServiceEntry, ServiceStartMode, SortColumn,
+    SortOrder, StartupEntry, SystemMonitor, SystemSnapshot, TrayController, TrayEvent, TrayWorkArea,
+    delete_service, download_pawnio_modules, export_settings_backup, filter_and_sort_processes,
+    find_file_lockers, hide_main_window, import_settings_json, inspect_process_details,
     is_autostart_enabled, is_process_elevated, is_taskmgr_replaced, list_connections,
     list_services, list_startup_items, load_settings, open_url, open_windows_task_manager,
-    relaunch_as_admin, restart_service, reveal_in_explorer, save_settings, set_autostart_enabled,
-    set_efficiency_mode, set_process_priority, set_process_suspended, set_service_start_mode,
-    set_startup_enabled, set_taskmgr_replaced, start_service, stop_service, terminate_pids,
-    terminate_process, terminate_process_tree,
+    pawnio_status, read_nvme_smart, reconnect_pawnio, relaunch_as_admin, restart_service,
+    reveal_in_explorer, save_settings, set_autostart_enabled, set_efficiency_mode,
+    set_pawnio_enabled, set_process_priority, set_process_suspended, set_service_start_mode,
+    set_startup_enabled, set_taskmgr_replaced, show_main_window, start_service, stop_service,
+    terminate_pids, terminate_process, terminate_process_tree, toggle_main_window,
 };
+use tray_popup::{TrayHoverView, TrayQuickPanelView, TraySharedState, popup_bounds_above_taskbar};
 
 use icon_cache::ProcessIconCache;
 pub use palette::BackdropMode;
@@ -78,9 +82,9 @@ impl MonitorTab {
             Self::Services,
             Self::Startup,
             Self::Connections,
-            Self::FileLocks,
             Self::History,
             Self::Components,
+            Self::FileLocks,
             Self::Settings,
             Self::About,
         ]
@@ -117,6 +121,42 @@ pub(crate) enum SettingsSection {
     Rules,
     Updates,
     ImportExport,
+}
+
+impl SettingsSection {
+    pub(crate) fn all() -> [Self; 10] {
+        [
+            Self::Appearance,
+            Self::StartupTray,
+            Self::Shortcuts,
+            Self::Permissions,
+            Self::Animations,
+            Self::DataHistory,
+            Self::AiAccess,
+            Self::Rules,
+            Self::Updates,
+            Self::ImportExport,
+        ]
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Appearance => 0,
+            Self::StartupTray => 1,
+            Self::Shortcuts => 2,
+            Self::Permissions => 3,
+            Self::Animations => 4,
+            Self::DataHistory => 5,
+            Self::AiAccess => 6,
+            Self::Rules => 7,
+            Self::Updates => 8,
+            Self::ImportExport => 9,
+        }
+    }
+
+    pub(crate) fn from_index(ix: usize) -> Self {
+        Self::all().get(ix).copied().unwrap_or(Self::Appearance)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +264,7 @@ pub struct MonitorView {
     snapshot: SystemSnapshot,
     active_tab: MonitorTab,
     perf_section: PerfSection,
+    perf_detail_view: bool,
     paused: bool,
     settings: AppSettings,
     is_dark: bool,
@@ -231,7 +272,9 @@ pub struct MonitorView {
     accent: AccentPreset,
     show_pc_panel: bool,
     last_sample_at: Instant,
+    sample_period_secs: f32,
     icon_cache: ProcessIconCache,
+    app_center_avatar: Option<Arc<RenderImage>>,
 
     // Global top search box (routes to active tab)
     global_search_input: Entity<InputState>,
@@ -291,6 +334,8 @@ pub struct MonitorView {
     components_search_input: Entity<InputState>,
     components_query: String,
     settings_section: SettingsSection,
+    settings_scroll_handle: ScrollHandle,
+    settings_scroll_pinned: Option<SettingsSection>,
     settings_search_input: Entity<InputState>,
     settings_query: String,
     is_elevated: bool,
@@ -302,9 +347,19 @@ pub struct MonitorView {
     applied_rule_pids: HashSet<u32>,
     show_third_party_notices: bool,
     about_feedback: Option<(bool, String)>,
+    disk_smart: Option<NvmeSmartInfo>,
+    disk_smart_hex: bool,
+    disk_show_serial: bool,
+
+    tray_controller: Option<Arc<TrayController>>,
+    tray_state: Arc<Mutex<TraySharedState>>,
+    tray_hover_win: Option<(AnyWindowHandle, Entity<TrayHoverView>)>,
+    tray_quick_win: Option<(AnyWindowHandle, Entity<TrayQuickPanelView>)>,
 
     _subscriptions: Vec<Subscription>,
     _sampler_task: Task<()>,
+    _tray_task: Task<()>,
+    _pawnio_task: Option<Task<()>>,
 }
 
 impl MonitorView {
@@ -332,6 +387,7 @@ impl MonitorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = load_settings();
+        set_pawnio_enabled(settings.kernel_sensors_enabled);
         let is_dark = settings.dark_mode;
         let backdrop_mode = BackdropMode::from_key(&settings.backdrop);
         let accent = AccentPreset::from_key(&settings.accent);
@@ -352,6 +408,8 @@ impl MonitorView {
                 .chain(startup_items.iter().filter_map(|s| s.exe_path.as_deref())),
             64,
         );
+
+        let app_center_avatar = icon_cache::load_patoma89_avatar();
 
         let global_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Buscar nombre, PID, ruta o servicio...")
@@ -428,6 +486,8 @@ impl MonitorView {
         let connections = list_connections(&process_names);
 
         let sampler_monitor = Arc::clone(&monitor);
+        let initial_sample_period_secs = (settings.sample_interval_ms as f32 / 1000.0).max(0.25);
+        let mut next_sleep_ms = settings.sample_interval_ms.clamp(250, 10_000);
         let sampler_task = cx.spawn(async move |this, cx| {
             loop {
                 let (paused, interval_ms) = this
@@ -437,13 +497,15 @@ impl MonitorView {
                     .unwrap_or((true, 1000));
 
                 cx.background_executor()
-                    .timer(Duration::from_millis(interval_ms))
+                    .timer(Duration::from_millis(next_sleep_ms.min(interval_ms)))
                     .await;
 
                 if paused {
+                    next_sleep_ms = interval_ms;
                     continue;
                 }
 
+                let sample_start = Instant::now();
                 let monitor_bg = Arc::clone(&sampler_monitor);
                 let next_snapshot = cx
                     .background_executor()
@@ -452,9 +514,12 @@ impl MonitorView {
                         guard.sample()
                     })
                     .await;
+                let sample_elapsed_ms = sample_start.elapsed().as_millis() as u64;
+                next_sleep_ms = interval_ms.saturating_sub(sample_elapsed_ms).max(50);
 
                 let update_res = this.update(cx, |view, cx| {
                     view.apply_snapshot(next_snapshot);
+                    view.sync_tray_metrics(cx);
                     cx.notify();
                 });
                 if update_res.is_err() {
@@ -473,12 +538,44 @@ impl MonitorView {
         let is_elevated = is_process_elevated();
         let taskmgr_replaced = is_taskmgr_replaced();
         let autostart_enabled = is_autostart_enabled();
+        let disk_smart = read_nvme_smart();
+
+        let tray_state = Arc::new(Mutex::new(TraySharedState::default()));
+        let (tray_controller, tray_rx) =
+            match TrayController::start(settings.tray_show_icon, settings.tray_hover_card) {
+                Some((ctrl, rx)) => (Some(Arc::new(ctrl)), Some(rx)),
+                None => (None, None),
+            };
+        let tray_task = cx.spawn(async move |this, cx| {
+            let Some(rx) = tray_rx else {
+                return;
+            };
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let mut events = Vec::new();
+                while let Ok(ev) = rx.try_recv() {
+                    events.push(ev);
+                }
+                if events.is_empty() {
+                    continue;
+                }
+                let res = this.update(cx, |view, cx| {
+                    view.handle_tray_events(events, cx);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        });
 
         let mut view = Self {
             monitor,
             snapshot: initial_snapshot,
             active_tab,
             perf_section: PerfSection::Cpu,
+            perf_detail_view: false,
             paused: false,
             settings,
             is_dark,
@@ -486,7 +583,9 @@ impl MonitorView {
             accent,
             show_pc_panel,
             last_sample_at: Instant::now(),
+            sample_period_secs: initial_sample_period_secs,
             icon_cache,
+            app_center_avatar,
             global_search_input,
             global_query: String::new(),
             active_only: false,
@@ -532,6 +631,8 @@ impl MonitorView {
             components_search_input,
             components_query: String::new(),
             settings_section: SettingsSection::Appearance,
+            settings_scroll_handle: ScrollHandle::new(),
+            settings_scroll_pinned: None,
             settings_search_input,
             settings_query: String::new(),
             is_elevated,
@@ -543,11 +644,26 @@ impl MonitorView {
             applied_rule_pids: HashSet::new(),
             show_third_party_notices: false,
             about_feedback: None,
+            disk_smart,
+            disk_smart_hex: false,
+            disk_show_serial: false,
+            tray_controller,
+            tray_state,
+            tray_hover_win: None,
+            tray_quick_win: None,
             _subscriptions: subscriptions,
             _sampler_task: sampler_task,
+            _tray_task: tray_task,
+            _pawnio_task: None,
         };
         view.update_process_trends();
         view.rebuild_all_filters();
+        view.sync_tray_metrics(cx);
+        if view.settings.kernel_sensors_enabled
+            && view.snapshot.sensors.pawnio_status.state == PawnIoState::ModulesMissing
+        {
+            view.trigger_download_pawnio_modules(cx);
+        }
         view
     }
 
@@ -557,10 +673,10 @@ impl MonitorView {
 
     pub(crate) fn scroll_phase(&self) -> f32 {
         if self.paused || !self.settings.smooth_60fps {
-            0.0
+            -1.0
         } else {
-            let interval = (self.settings.sample_interval_ms as f32 / 1000.0).max(0.25);
-            (self.last_sample_at.elapsed().as_secs_f32() / interval).clamp(0.0, 1.0)
+            let period = self.sample_period_secs.max(0.25);
+            (self.last_sample_at.elapsed().as_secs_f32() / period).clamp(0.0, 1.0)
         }
     }
 
@@ -588,6 +704,7 @@ impl MonitorView {
     ) {
         f(&mut self.settings);
         self.persist_settings();
+        self.sync_tray_metrics(cx);
         cx.notify();
     }
 
@@ -649,7 +766,10 @@ impl MonitorView {
 
     fn apply_snapshot(&mut self, snapshot: SystemSnapshot) {
         self.snapshot = snapshot;
-        self.last_sample_at = Instant::now();
+        let now = Instant::now();
+        let measured = now.duration_since(self.last_sample_at).as_secs_f32().clamp(0.25, 10.0);
+        self.sample_period_secs = (self.sample_period_secs * 0.7 + measured * 0.3).clamp(0.25, 10.0);
+        self.last_sample_at = now;
         self.icon_cache.warm_paths(
             self.snapshot
                 .processes
@@ -659,19 +779,19 @@ impl MonitorView {
         );
         self.update_process_trends();
 
-        if let Some(pid) = self.selected_pid {
-            if let Some(proc_entry) = self.snapshot.processes.iter().find(|p| p.pid == pid) {
-                if self.selected_proc_cpu_history.len() >= 30 {
-                    self.selected_proc_cpu_history.pop_front();
-                }
-                self.selected_proc_cpu_history
-                    .push_back(proc_entry.cpu_percent);
-                let exe = proc_entry.exe_path.clone();
-                self.selected_proc_details = Some((
-                    pid,
-                    inspect_process_details(pid, exe.as_deref(), &self.snapshot.processes),
-                ));
+        if let Some(pid) = self.selected_pid
+            && let Some(proc_entry) = self.snapshot.processes.iter().find(|p| p.pid == pid)
+        {
+            if self.selected_proc_cpu_history.len() >= 30 {
+                self.selected_proc_cpu_history.pop_front();
             }
+            self.selected_proc_cpu_history
+                .push_back(proc_entry.cpu_percent);
+            let exe = proc_entry.exe_path.clone();
+            self.selected_proc_details = Some((
+                pid,
+                inspect_process_details(pid, exe.as_deref(), &self.snapshot.processes),
+            ));
         }
 
         self.rebuild_filtered_processes();
@@ -679,6 +799,269 @@ impl MonitorView {
             let names = build_process_name_map(&self.snapshot.processes);
             self.connections = list_connections(&names);
             self.rebuild_filtered_connections();
+        }
+    }
+
+    pub(crate) fn refresh_disk_smart(&mut self, cx: &mut Context<Self>) {
+        self.disk_smart = read_nvme_smart();
+        cx.notify();
+    }
+
+    pub(crate) fn quit_app(&mut self, cx: &mut Context<Self>) {
+        self.close_tray_hover(cx);
+        self.close_tray_quick(cx);
+        if let Some(ref ctrl) = self.tray_controller {
+            ctrl.shutdown();
+        }
+        cx.quit();
+    }
+
+    fn sync_tray_metrics(&mut self, cx: &mut App) {
+        let snap = &self.snapshot;
+        let p = self.palette();
+        let cpu_pct = snap.cpu_total_percent;
+        let mem_pct = snap.memory.usage_percent();
+        let gpu_pct = snap
+            .sensors
+            .gpu_util_percent
+            .map(|v| v as f32)
+            .or_else(|| snap.gpus.first().map(|g| g.vram_usage_percent()));
+
+        let cpu_series: Vec<f32> = snap
+            .history
+            .cpu_percent
+            .iter()
+            .rev()
+            .take(30)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let mem_series: Vec<f32> = snap
+            .history
+            .memory_percent
+            .iter()
+            .rev()
+            .take(30)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let gpu_series: Vec<f32> = if snap.history.gpu_util_percent.is_empty() {
+            snap.history
+                .gpu_vram_percent
+                .iter()
+                .rev()
+                .take(30)
+                .copied()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        } else {
+            snap.history
+                .gpu_util_percent
+                .iter()
+                .rev()
+                .take(30)
+                .copied()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
+        let net_rates: Vec<f64> = snap
+            .history
+            .net_rx_bytes_per_sec
+            .iter()
+            .zip(snap.history.net_tx_bytes_per_sec.iter())
+            .rev()
+            .take(30)
+            .map(|(r, t)| r + t)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let (net_series, _) = crate::charts::normalize_rates(&net_rates, 32.0 * 1024.0);
+
+        let mut procs: Vec<&monitor_core::ProcessEntry> = snap
+            .processes
+            .iter()
+            .filter(|pr| !pr.name.eq_ignore_ascii_case("System Idle Process"))
+            .collect();
+        procs.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
+        let top_processes: Vec<(String, f32)> = procs
+            .into_iter()
+            .take(3)
+            .map(|pr| (pr.name.clone(), pr.cpu_percent))
+            .collect();
+
+        if let Ok(mut guard) = self.tray_state.lock() {
+            *guard = TraySharedState {
+                cpu_pct,
+                cpu_temp_c: snap.sensors.cpu_temp_c,
+                mem_pct,
+                mem_used_bytes: snap.memory.used_bytes,
+                mem_total_bytes: snap.memory.total_bytes,
+                gpu_pct,
+                gpu_temp_c: snap.sensors.gpu_temp_c,
+                net_rx_bps: snap.total_rx_bytes_per_sec,
+                net_tx_bps: snap.total_tx_bytes_per_sec,
+                cpu_series,
+                mem_series,
+                gpu_series,
+                net_series,
+                top_processes,
+                paused: self.paused,
+                palette: p,
+            };
+        }
+
+        if let Some(ref ctrl) = self.tray_controller {
+            ctrl.update_metrics(
+                cpu_pct,
+                mem_pct,
+                gpu_pct,
+                self.settings.tray_show_icon,
+                self.settings.tray_hover_card,
+            );
+        }
+
+        if let Some((handle, ref entity)) = self.tray_hover_win {
+            if handle.update(cx, |_, _, _| {}).is_ok() {
+                entity.update(cx, |_, cx| cx.notify());
+            } else {
+                self.tray_hover_win = None;
+            }
+        }
+        if let Some((handle, ref entity)) = self.tray_quick_win {
+            if handle.update(cx, |_, _, _| {}).is_ok() {
+                entity.update(cx, |_, cx| cx.notify());
+            } else {
+                self.tray_quick_win = None;
+            }
+        }
+    }
+
+    fn close_tray_hover(&mut self, cx: &mut App) {
+        if let Some((handle, _)) = self.tray_hover_win.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    fn close_tray_quick(&mut self, cx: &mut App) {
+        if let Some((handle, _)) = self.tray_quick_win.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    fn open_tray_hover(&mut self, x: f32, work: TrayWorkArea, cx: &mut App) {
+        if !self.settings.tray_show_icon
+            || !self.settings.tray_hover_card
+            || self.tray_quick_win.is_some()
+        {
+            return;
+        }
+        self.close_tray_hover(cx);
+        let shared = Arc::clone(&self.tray_state);
+        let bounds = popup_bounds_above_taskbar(x, work, 264.0, 198.0);
+        if let Ok((handle, entity)) = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(264.), px(198.))),
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                titlebar: None,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..WindowOptions::default()
+            },
+            cx,
+            |_, cx| cx.new(|_| TrayHoverView { shared }),
+        ) {
+            self.tray_hover_win = Some((handle, entity));
+        }
+    }
+
+    fn open_tray_quick(&mut self, x: f32, work: TrayWorkArea, cx: &mut Context<Self>) {
+        self.close_tray_hover(cx);
+        if self.tray_quick_win.is_some() {
+            self.close_tray_quick(cx);
+            return;
+        }
+        let shared = Arc::clone(&self.tray_state);
+        let main_weak = cx.entity().downgrade();
+        let bounds = popup_bounds_above_taskbar(x, work, 356.0, 468.0);
+        if let Ok((handle, entity)) = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(356.), px(468.))),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                titlebar: None,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..WindowOptions::default()
+            },
+            cx,
+            |window, cx| cx.new(|cx| TrayQuickPanelView::new(shared, main_weak, window, cx)),
+        ) {
+            self.tray_quick_win = Some((handle, entity));
+        }
+    }
+
+    fn handle_tray_events(&mut self, events: Vec<TrayEvent>, cx: &mut Context<Self>) {
+        for ev in events {
+            match ev {
+                TrayEvent::LeftClick => {
+                    self.close_tray_hover(cx);
+                    self.close_tray_quick(cx);
+                    self.apply_tray_reopen_tab(cx);
+                    toggle_main_window(self.settings.tray_keep_on_close);
+                }
+                TrayEvent::HoverEnter { x, y: _, work } => {
+                    self.open_tray_hover(x, work, cx);
+                }
+                TrayEvent::HoverLeave => {
+                    self.close_tray_hover(cx);
+                }
+                TrayEvent::RightClick { x, y: _, work } => {
+                    self.close_tray_hover(cx);
+                    match self.settings.tray_right_click_mode.as_str() {
+                        "open" => {
+                            show_main_window();
+                            self.apply_tray_reopen_tab(cx);
+                        }
+                        "pause" => self.toggle_pause(cx),
+                        "settings" => {
+                            show_main_window();
+                            self.set_tab(MonitorTab::Settings, cx);
+                        }
+                        "exit" => self.quit_app(cx),
+                        _ => self.open_tray_quick(x, work, cx),
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_tray_reopen_tab(&mut self, cx: &mut Context<Self>) {
+        match self.settings.tray_reopen_mode.as_str() {
+            "processes" => self.set_tab(MonitorTab::Processes, cx),
+            "performance" => self.set_tab(MonitorTab::Performance, cx),
+            _ => {}
         }
     }
 
@@ -702,6 +1085,9 @@ impl MonitorView {
 
     pub(crate) fn set_perf_section(&mut self, section: PerfSection, cx: &mut Context<Self>) {
         self.perf_section = section;
+        if section == PerfSection::Network {
+            self.perf_detail_view = false;
+        }
         cx.notify();
     }
 
@@ -746,6 +1132,7 @@ impl MonitorView {
 
     pub(crate) fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         self.paused = !self.paused;
+        self.sync_tray_metrics(cx);
         cx.notify();
     }
 
@@ -1292,9 +1679,9 @@ impl MonitorView {
                 self.settings_feedback = Some((
                     true,
                     if next {
-                        "RustyTasks agregado al inicio de Windows.".to_string()
+                        "TaskPulse agregado al inicio de Windows.".to_string()
                     } else {
-                        "RustyTasks quitado del inicio de Windows.".to_string()
+                        "TaskPulse quitado del inicio de Windows.".to_string()
                     },
                 ));
             }
@@ -1360,6 +1747,122 @@ impl MonitorView {
                 self.settings_feedback = Some((false, err.to_string()));
             }
         }
+        cx.notify();
+    }
+
+    pub(crate) fn set_kernel_sensors_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.kernel_sensors_enabled = enabled;
+        self.persist_settings();
+        set_pawnio_enabled(enabled);
+        if enabled {
+            reconnect_pawnio();
+            let st = pawnio_status();
+            self.snapshot.sensors.pawnio_status = st.clone();
+            if st.state == PawnIoState::ModulesMissing {
+                self.trigger_download_pawnio_modules(cx);
+                return;
+            }
+            self.settings_feedback = Some((true, "Sensores del kernel (PawnIO) activados.".to_string()));
+        } else {
+            self.snapshot.sensors.pawnio_status = pawnio_status();
+            self.snapshot.sensors.cpu_core_temps_c.clear();
+            self.snapshot.sensors.cpu_package_power_watts = None;
+            self.snapshot.sensors.cpu_cores_power_watts = None;
+            self.snapshot.sensors.cpu_core_voltage_v = None;
+            self.snapshot.sensors.pch_temp_c = None;
+            self.snapshot.sensors.dram_timings = None;
+            self.settings_feedback = Some((true, "Sensores del kernel (PawnIO) desactivados.".to_string()));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_reconnect_pawnio(&mut self, cx: &mut Context<Self>) {
+        set_pawnio_enabled(self.settings.kernel_sensors_enabled);
+        reconnect_pawnio();
+        let monitor = Arc::clone(&self.monitor);
+        let task = cx.spawn(async move |this, cx| {
+            let next_snapshot = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = monitor.lock().expect("monitor mutex poisoned");
+                    guard.sample()
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let st = next_snapshot.sensors.pawnio_status.clone();
+                view.apply_snapshot(next_snapshot);
+                view.settings_feedback = Some(match st.state {
+                    PawnIoState::Connected => (
+                        true,
+                        format!(
+                            "PawnIO conectado ({}).",
+                            st.active_modules.join(", ")
+                        ),
+                    ),
+                    PawnIoState::ModulesMissing => (
+                        false,
+                        "Faltan los módulos .bin de PawnIO. Usa «Descargar módulos».".to_string(),
+                    ),
+                    PawnIoState::AccessDenied => (
+                        false,
+                        "PawnIO requiere permisos de administrador.".to_string(),
+                    ),
+                    PawnIoState::DriverNotInstalled => (
+                        false,
+                        "No se encontró el controlador PawnIO instalado en Windows.".to_string(),
+                    ),
+                    _ => (true, "Estado de PawnIO actualizado.".to_string()),
+                });
+                cx.notify();
+            });
+        });
+        self._pawnio_task = Some(task);
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_download_pawnio_modules(&mut self, cx: &mut Context<Self>) {
+        self.snapshot.sensors.pawnio_status.state = PawnIoState::Downloading;
+        self.settings_feedback = Some((
+            true,
+            "Descargando módulos oficiales firmados de PawnIO...".to_string(),
+        ));
+        let monitor = Arc::clone(&self.monitor);
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let dl = download_pawnio_modules();
+                    let snap = if dl.is_ok() {
+                        let mut guard = monitor.lock().expect("monitor mutex poisoned");
+                        Some(guard.sample())
+                    } else {
+                        None
+                    };
+                    (dl, snap)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res.0 {
+                    Ok(count) => {
+                        if let Some(snap) = res.1 {
+                            view.apply_snapshot(snap);
+                        } else {
+                            view.snapshot.sensors.pawnio_status = pawnio_status();
+                        }
+                        view.settings_feedback = Some((
+                            true,
+                            format!("Se instalaron {count} módulos oficiales de PawnIO correctamente."),
+                        ));
+                    }
+                    Err(err) => {
+                        view.snapshot.sensors.pawnio_status = pawnio_status();
+                        view.settings_feedback = Some((false, err));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._pawnio_task = Some(task);
         cx.notify();
     }
 
@@ -1504,7 +2007,7 @@ impl MonitorView {
             .map(|g| g.name.as_str())
             .unwrap_or("Sin GPU DXGI");
         let report = format!(
-            "TaskPulse v0.1.0 · Suite Pulse (MIT)\nEquipo: {}\nSistema: {}\nCPU: {} ({} hilos lógicos)\nRAM: {} / {}\nGPU: {}\nPrivilegios: {}\nApariencia: {} · {}",
+            "TaskPulse v0.2.0 · Suite Pulse (MIT)\nEquipo: {}\nSistema: {}\nCPU: {} ({} hilos lógicos)\nRAM: {} / {}\nGPU: {}\nPrivilegios: {}\nApariencia: {} · {}",
             self.snapshot.host_name,
             self.snapshot.os_name,
             self.snapshot.cpu_brand,
@@ -1988,7 +2491,13 @@ impl MonitorView {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .on_click(|_, window, _| window.remove_window())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.settings.tray_show_icon && this.settings.tray_keep_on_close {
+                                            hide_main_window();
+                                        } else {
+                                            this.quit_app(cx);
+                                        }
+                                    }))
                                     .child(
                                         Icon::new(IconName::X)
                                             .size(px(13.))
@@ -2006,7 +2515,7 @@ impl MonitorView {
             .px_3p5()
             .bg(p.shell_bg)
             .border_b_1()
-            .border_color(p.border_subtle)
+            .border_color(p.border_subtle.alpha(0.6))
             .items_center()
             .justify_between()
             .child(
@@ -2208,7 +2717,7 @@ impl MonitorView {
                     .items_center()
                     .gap_4()
                     .text_color(p.text_muted)
-                    .child("TaskPulse v0.1.0 · Suite Pulse · MIT")
+                    .child("TaskPulse v0.2.0 · Suite Pulse · MIT")
                     .child(format!("Subprocesos {threads}"))
                     .child(format!("Identificadores {handles}"))
                     .child(format!("En caché {}", format_bytes(perf.system_cache_bytes)))

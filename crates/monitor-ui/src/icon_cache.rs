@@ -11,6 +11,18 @@ use monitor_core::extract_exe_icon_bgra;
 
 use crate::palette::{UiPalette, process_avatar_hue};
 
+/// Loads Patoma89's embedded avatar PNG and converts RGBA -> BGRA for GPUI `RenderImage`.
+pub fn load_patoma89_avatar() -> Option<Arc<RenderImage>> {
+    let bytes = include_bytes!("../assets/patoma89-avatar.png");
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let mut rgba = dyn_img.to_rgba8();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let frame = Frame::new(rgba);
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
+}
+
 /// Caches native executable icons converted to GPU-ready `RenderImage`s.
 #[derive(Default)]
 pub struct ProcessIconCache {

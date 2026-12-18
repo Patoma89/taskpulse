@@ -560,8 +560,6 @@ impl MonitorView {
                             p.surface_hover
                         })
                     })
-                    .border_b_1()
-                    .border_color(p.border_subtle.alpha(0.55))
                     .items_center()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -740,8 +738,6 @@ impl MonitorView {
                     p.surface_hover
                 })
             })
-            .border_b_1()
-            .border_color(p.border_subtle.alpha(0.55))
             .items_center()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -883,8 +879,13 @@ impl MonitorView {
                 "Procesador",
                 snap.cpu_brand.clone(),
                 format!(
-                    "{} núcleos · {} MHz",
-                    snap.logical_cores, snap.cpu_frequency_mhz
+                    "{} núcleos · {} MHz{}",
+                    snap.logical_cores,
+                    snap.cpu_frequency_mhz,
+                    snap.sensors
+                        .cpu_temp_c
+                        .map(|t| format!(" · {t:.0} °C"))
+                        .unwrap_or_default()
                 ),
                 p.cpu,
                 PerfSection::Cpu,
@@ -921,10 +922,14 @@ impl MonitorView {
                         }
                     ),
                     format!(
-                        "{} · {} ({} libres)",
+                        "{} · {} ({} libres){}",
                         format_bytes(disk.total_bytes),
                         disk.kind,
-                        format_bytes(disk.available_bytes)
+                        format_bytes(disk.available_bytes),
+                        snap.sensors
+                            .disk_temp_c
+                            .map(|t| format!(" · {t:.0} °C"))
+                            .unwrap_or_default()
                     ),
                     p.disk,
                     PerfSection::Disks,
@@ -956,9 +961,13 @@ impl MonitorView {
                     "Gráficos",
                     gpu.name.clone(),
                     format!(
-                        "VRAM {} / {}",
+                        "VRAM {} / {}{}",
                         format_bytes(gpu.vram_used_bytes),
-                        format_bytes(gpu.dedicated_vram_bytes)
+                        format_bytes(gpu.dedicated_vram_bytes),
+                        snap.sensors
+                            .gpu_temp_c
+                            .map(|t| format!(" · {t:.0} °C"))
+                            .unwrap_or_default()
                     ),
                     p.gpu,
                     PerfSection::Gpu,

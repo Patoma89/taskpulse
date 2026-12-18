@@ -4,12 +4,16 @@ pub mod connections;
 pub mod file_locks;
 pub mod format;
 pub mod gpu;
+pub mod hardware;
 pub mod icons;
+pub mod pawnio;
 pub mod perf_info;
 pub mod process_details;
+pub mod sensors;
 pub mod services;
 pub mod settings;
 pub mod startup;
+pub mod tray;
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -24,9 +28,18 @@ pub use collector::SystemMonitor;
 pub use connections::list_connections;
 pub use file_locks::find_file_lockers;
 pub use gpu::{GpuStats, list_gpus};
+pub use hardware::{
+    CpuHardwareInfo, HardwareInfo, MemoryHardwareInfo, MemorySlotInfo, NetworkAdapterInfo,
+    NvmeSmartInfo, StorageHardwareInfo, read_hardware_info, read_nvme_smart,
+};
 pub use icons::{RawIconBgra, extract_exe_icon_bgra};
+pub use pawnio::{
+    DramTimings, PawnIoSample, PawnIoState, PawnIoStatus, download_pawnio_modules,
+    is_pawnio_enabled, pawnio_modules_dir, pawnio_status, reconnect_pawnio, set_pawnio_enabled,
+};
 pub use perf_info::{SystemPerfCounters, read_perf_counters};
 pub use process_details::{ProcessDetails, inspect_process_details};
+pub use sensors::{CoreCState, SensorReadings, read_sensors};
 pub use services::{
     ServiceEntry, ServiceStartMode, delete_service, extract_service_exe_path, list_services,
     restart_service, set_service_start_mode, start_service, stop_service,
@@ -36,6 +49,9 @@ pub use settings::{
     save_settings, serialize_settings_json, settings_path,
 };
 pub use startup::{StartupEntry, list_startup_items, set_startup_enabled};
+pub use tray::{
+    TrayController, TrayEvent, TrayWorkArea, hide_main_window, show_main_window, toggle_main_window,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProcessPriority {
@@ -224,12 +240,19 @@ pub struct HistoryProcessSnapshot {
 pub struct HistoryBuffer {
     pub capacity: usize,
     pub cpu_percent: VecDeque<f32>,
+    pub cpu_kernel_percent: VecDeque<f32>,
+    pub cpu_freq_ghz: VecDeque<f32>,
     pub memory_percent: VecDeque<f32>,
     pub memory_used_bytes: VecDeque<u64>,
     pub disk_io_bytes_per_sec: VecDeque<f64>,
+    pub disk_read_bytes_per_sec: VecDeque<f64>,
+    pub disk_write_bytes_per_sec: VecDeque<f64>,
     pub net_rx_bytes_per_sec: VecDeque<f64>,
     pub net_tx_bytes_per_sec: VecDeque<f64>,
+    pub cpu_temp_c: VecDeque<f32>,
     pub gpu_vram_percent: VecDeque<f32>,
+    pub gpu_util_percent: VecDeque<f32>,
+    pub gpu_temp_c: VecDeque<f32>,
     pub per_core_percent: Vec<VecDeque<f32>>,
     pub peaks: VecDeque<HistoryPeakPoint>,
     pub timestamps: VecDeque<String>,
@@ -243,12 +266,19 @@ impl HistoryBuffer {
         Self {
             capacity: cap,
             cpu_percent: VecDeque::with_capacity(cap),
+            cpu_kernel_percent: VecDeque::with_capacity(cap),
+            cpu_freq_ghz: VecDeque::with_capacity(cap),
             memory_percent: VecDeque::with_capacity(cap),
             memory_used_bytes: VecDeque::with_capacity(cap),
             disk_io_bytes_per_sec: VecDeque::with_capacity(cap),
+            disk_read_bytes_per_sec: VecDeque::with_capacity(cap),
+            disk_write_bytes_per_sec: VecDeque::with_capacity(cap),
             net_rx_bytes_per_sec: VecDeque::with_capacity(cap),
             net_tx_bytes_per_sec: VecDeque::with_capacity(cap),
+            cpu_temp_c: VecDeque::with_capacity(cap),
             gpu_vram_percent: VecDeque::with_capacity(cap),
+            gpu_util_percent: VecDeque::with_capacity(cap),
+            gpu_temp_c: VecDeque::with_capacity(cap),
             per_core_percent: Vec::new(),
             peaks: VecDeque::with_capacity(cap),
             timestamps: VecDeque::with_capacity(cap),
@@ -279,6 +309,44 @@ impl HistoryBuffer {
             self.capacity,
             vram_percent.clamp(0.0, 100.0),
         );
+    }
+
+    pub fn push_cpu_details(&mut self, kernel_pct: f32, freq_ghz: f32) {
+        push_bounded(
+            &mut self.cpu_kernel_percent,
+            self.capacity,
+            kernel_pct.clamp(0.0, 100.0),
+        );
+        push_bounded(&mut self.cpu_freq_ghz, self.capacity, freq_ghz.clamp(0.0, 10.0));
+    }
+
+    pub fn push_telemetry_extras(
+        &mut self,
+        disk_read_bps: f64,
+        disk_write_bps: f64,
+        cpu_temp: Option<f32>,
+        gpu_util: Option<f32>,
+        gpu_temp: Option<f32>,
+    ) {
+        push_bounded(
+            &mut self.disk_read_bytes_per_sec,
+            self.capacity,
+            disk_read_bps.max(0.0),
+        );
+        push_bounded(
+            &mut self.disk_write_bytes_per_sec,
+            self.capacity,
+            disk_write_bps.max(0.0),
+        );
+        if let Some(t) = cpu_temp {
+            push_bounded(&mut self.cpu_temp_c, self.capacity, t.clamp(0.0, 130.0));
+        }
+        if let Some(u) = gpu_util {
+            push_bounded(&mut self.gpu_util_percent, self.capacity, u.clamp(0.0, 100.0));
+        }
+        if let Some(gt) = gpu_temp {
+            push_bounded(&mut self.gpu_temp_c, self.capacity, gt.clamp(0.0, 130.0));
+        }
     }
 
     pub fn push_cores(&mut self, cores: &[CpuCoreUsage]) {
@@ -312,12 +380,19 @@ impl HistoryBuffer {
 
     pub fn clear(&mut self) {
         self.cpu_percent.clear();
+        self.cpu_kernel_percent.clear();
+        self.cpu_freq_ghz.clear();
         self.memory_percent.clear();
         self.memory_used_bytes.clear();
         self.disk_io_bytes_per_sec.clear();
+        self.disk_read_bytes_per_sec.clear();
+        self.disk_write_bytes_per_sec.clear();
         self.net_rx_bytes_per_sec.clear();
         self.net_tx_bytes_per_sec.clear();
+        self.cpu_temp_c.clear();
         self.gpu_vram_percent.clear();
+        self.gpu_util_percent.clear();
+        self.gpu_temp_c.clear();
         for q in &mut self.per_core_percent {
             q.clear();
         }
@@ -352,8 +427,12 @@ pub struct SystemSnapshot {
     pub total_rx_bytes_per_sec: f64,
     pub total_tx_bytes_per_sec: f64,
     pub total_disk_io_bytes_per_sec: f64,
+    pub total_disk_read_bytes_per_sec: f64,
+    pub total_disk_write_bytes_per_sec: f64,
     pub processes: Vec<ProcessEntry>,
     pub perf: SystemPerfCounters,
+    pub sensors: SensorReadings,
+    pub hardware: HardwareInfo,
     pub uptime_secs: u64,
     pub history: HistoryBuffer,
 }

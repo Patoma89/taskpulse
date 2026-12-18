@@ -216,8 +216,6 @@ impl MonitorView {
                                                     p.surface_hover
                                                 })
                                             })
-                                            .border_b_1()
-                                            .border_color(p.border_subtle.alpha(0.55))
                                             .items_center()
                                             .cursor_pointer()
                                             .text_xs()

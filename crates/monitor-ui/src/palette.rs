@@ -163,8 +163,8 @@ impl UiPalette {
                 surface_elevated: hsla(225. / 360., 0.07, 0.185, elevated_alpha),
                 surface_hover: hsla(225. / 360., 0.08, 0.22, 0.72),
                 surface_selected: accent_color.alpha(0.16),
-                border_subtle: hsla(0., 0., 1., 0.075),
-                border_strong: hsla(0., 0., 1., 0.15),
+                border_subtle: hsla(220. / 360., 0.14, 0.70, 0.055),
+                border_strong: hsla(220. / 360., 0.14, 0.72, 0.11),
                 text_primary: rgb(0xf1f3f5).into(),
                 text_secondary: rgb(0xa6adb8).into(),
                 text_muted: rgb(0x727985).into(),
@@ -172,8 +172,8 @@ impl UiPalette {
                 heat_cell: hsla(28. / 360., 0.55, 0.45, 1.0),
                 cpu: rgb(0x38bdf8).into(),
                 memory: rgb(0xa78bfa).into(),
-                disk: rgb(0x34d399).into(),
-                network: rgb(0xfbbf24).into(),
+                disk: rgb(0xf59e0b).into(),
+                network: rgb(0x34d399).into(),
                 gpu: rgb(0xf472b6).into(),
                 success: rgb(0x34d399).into(),
                 warning: rgb(0xf59e0b).into(),
@@ -197,8 +197,8 @@ impl UiPalette {
                 heat_cell: hsla(28. / 360., 0.78, 0.50, 1.0),
                 cpu: rgb(0x0284c7).into(),
                 memory: rgb(0x7c3aed).into(),
-                disk: rgb(0x059669).into(),
-                network: rgb(0xd97706).into(),
+                disk: rgb(0xd97706).into(),
+                network: rgb(0x059669).into(),
                 gpu: rgb(0xdb2777).into(),
                 success: rgb(0x059669).into(),
                 warning: rgb(0xd97706).into(),
@@ -264,9 +264,16 @@ pub fn render_toggle_switch(
     let track_bg = if checked {
         p.accent
     } else if p.is_dark {
-        hsla(0., 0., 1., 0.12)
+        hsla(0., 0., 1., 0.05)
     } else {
-        hsla(0., 0., 0., 0.14)
+        hsla(0., 0., 0., 0.06)
+    };
+    let track_border = if checked {
+        p.accent
+    } else if p.is_dark {
+        hsla(0., 0., 1., 0.34)
+    } else {
+        hsla(0., 0., 0., 0.32)
     };
     let thumb_bg: Hsla = if checked {
         if p.is_dark {
@@ -280,22 +287,38 @@ pub fn render_toggle_switch(
 
     div()
         .id(id)
-        .w(px(38.))
+        .w(px(40.))
         .h(px(20.))
         .px(px(3.))
         .rounded_full()
         .bg(track_bg)
         .border_1()
-        .border_color(if checked {
-            p.accent
-        } else {
-            p.border_strong
-        })
+        .border_color(track_border)
         .flex()
         .items_center()
         .when(checked, |el| el.justify_end())
         .when(!checked, |el| el.justify_start())
         .when(enabled, |el| el.cursor_pointer().on_click(on_click))
         .when(!enabled, |el| el.opacity(0.5))
-        .child(div().size(px(14.)).rounded_full().bg(thumb_bg))
+        .child(div().size(px(12.)).rounded_full().bg(thumb_bg))
+}
+
+/// WinUI 3 labeled toggle switch with localized state label ("Activado" / "Desactivado").
+pub fn render_labeled_toggle_switch(
+    id: impl Into<gpui_kit::ElementId>,
+    checked: bool,
+    enabled: bool,
+    p: UiPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    gpui_kit::component::h_flex()
+        .items_center()
+        .gap_2p5()
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .child(if checked { "Activado" } else { "Desactivado" }),
+        )
+        .child(render_toggle_switch(id, checked, enabled, p, on_click))
 }

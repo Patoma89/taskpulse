@@ -295,11 +295,11 @@ fn list_windows_services() -> Vec<ServiceEntry> {
         let mut binary_path = None;
         let mut description = String::new();
 
-        if !item.lpServiceName.is_null() {
-            if let Ok(svc) =
+        if !item.lpServiceName.is_null()
+            && let Ok(svc) =
                 unsafe { OpenServiceW(scm, PCWSTR(item.lpServiceName.0), SERVICE_QUERY_CONFIG) }
-            {
-                let _svc_guard = ScGuard(svc);
+        {
+            let _svc_guard = ScGuard(svc);
                 let mut needed = 0u32;
                 if unsafe {
                     QueryServiceConfigW(
@@ -365,7 +365,6 @@ fn list_windows_services() -> Vec<ServiceEntry> {
                     let desc_ptr = unsafe { &*(desc_buf.as_ptr() as *const SERVICE_DESCRIPTIONW) };
                     description = unsafe { pwstr_to_string(desc_ptr.lpDescription) };
                 }
-            }
         }
 
         out.push(ServiceEntry {

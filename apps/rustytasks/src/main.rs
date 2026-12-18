@@ -11,10 +11,10 @@ fn parse_config() -> MonitorConfig {
     let mut config = MonitorConfig::default();
 
     while let Some(arg) = args.next() {
-        if arg == "--file-lock" {
-            if let Some(path) = args.next() {
-                config.initial_file_lock_path = Some(path);
-            }
+        if arg == "--file-lock"
+            && let Some(path) = args.next()
+        {
+            config.initial_file_lock_path = Some(path);
         }
     }
 

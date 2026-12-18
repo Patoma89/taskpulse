@@ -99,8 +99,6 @@ impl MonitorView {
                                             .pr_4()
                                             .gap_3()
                                             .hover(move |s| s.bg(p.surface_hover))
-                                            .border_b_1()
-                                            .border_color(p.border_subtle)
                                             .items_center()
                                             .text_xs()
                                             .child(

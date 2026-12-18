@@ -118,7 +118,7 @@ impl MonitorView {
                                                     .bg(p.surface_elevated)
                                                     .text_xs()
                                                     .text_color(p.text_secondary)
-                                                    .child("0.1.0 · Estable · Suite Pulse"),
+                                                    .child("0.2.0 · Estable · Suite Pulse"),
                                             ),
                                     )
                                     .child(
@@ -160,9 +160,9 @@ impl MonitorView {
                                     .small()
                                     .secondary()
                                     .label("Salir de TaskPulse")
-                                    .on_click(|_, window, _| {
-                                        window.remove_window();
-                                    }),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.quit_app(cx);
+                                    })),
                             ),
                     ),
             )
@@ -180,8 +180,6 @@ impl MonitorView {
                             .bg(p.surface)
                             .border_1()
                             .border_color(p.border_subtle)
-                            .border_t_2()
-                            .border_color(p.accent.alpha(0.55))
                             .shadow(card_shadow(p.is_dark))
                             .gap_3()
                             .child(
@@ -197,8 +195,21 @@ impl MonitorView {
                                         h_flex()
                                             .items_center()
                                             .gap_3()
-                                            .child(
-                                                div()
+                                            .child(match self.app_center_avatar.clone() {
+                                                Some(avatar) => div()
+                                                    .size(px(36.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(9.))
+                                                    .overflow_hidden()
+                                                    .border_1()
+                                                    .border_color(p.border_subtle)
+                                                    .child(
+                                                        img(avatar)
+                                                            .size(px(36.))
+                                                            .rounded(px(8.)),
+                                                    )
+                                                    .into_any_element(),
+                                                None => div()
                                                     .size(px(36.))
                                                     .rounded(px(9.))
                                                     .bg(p.accent.alpha(0.14))
@@ -209,8 +220,9 @@ impl MonitorView {
                                                         Icon::new(IconName::Globe)
                                                             .size(px(18.))
                                                             .text_color(p.accent),
-                                                    ),
-                                            )
+                                                    )
+                                                    .into_any_element(),
+                                            })
                                             .child(
                                                 v_flex()
                                                     .gap_0p5()

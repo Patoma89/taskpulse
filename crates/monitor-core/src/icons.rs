@@ -129,14 +129,16 @@ fn extract_windows_icon(exe_path: &str) -> Option<RawIconBgra> {
     }
     let _dc_guard = DcGuard(hdc);
 
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,
-        biHeight: -height, // Top-down BGRA
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height, // Top-down BGRA
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -159,7 +161,7 @@ fn extract_windows_icon(exe_path: &str) -> Option<RawIconBgra> {
 
     // Legacy icons without an embedded alpha channel leave every alpha byte as 0.
     // Reconstruct alpha from hbmMask when needed.
-    let has_alpha = buf.chunks_exact(4).any(|px| px[3] != 0);
+    let has_alpha = buf.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
     if !has_alpha && !icon_info.hbmMask.0.is_null() {
         let mut mask_buf = vec![0u8; pixel_count * 4];
         let mask_lines = unsafe {
@@ -174,11 +176,16 @@ fn extract_windows_icon(exe_path: &str) -> Option<RawIconBgra> {
             )
         };
         if mask_lines > 0 {
-            for (px, mask_px) in buf.chunks_exact_mut(4).zip(mask_buf.chunks_exact(4)) {
+            for (px, mask_px) in buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(mask_buf.as_chunks::<4>().0.iter())
+            {
                 px[3] = if mask_px[0] == 0 { 255 } else { 0 };
             }
         } else {
-            for px in buf.chunks_exact_mut(4) {
+            for px in buf.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }

@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>TaskPulse v0.1.0 — Monitor de Sistema y Administrador de Tareas (Suite Pulse)</title>
+    <title>TaskPulse v0.2.0 — Monitor de Sistema y Administrador de Tareas (Suite Pulse)</title>
     <meta
       name="description"
       content="Administrador de tareas y monitor de sistema nativo para Windows 10/11 x64 escrito en Rust + GPUI. 100% MIT clean-room, DXGI, Win32 Restart Manager, SCM y 0% telemetría."
@@ -395,16 +395,16 @@
           <div class="kicker">Suite Pulse · Rust + GPUI · 100% Clean-Room MIT</div>
           <h1>Monitor de sistema y administrador de tareas nativo para Windows.</h1>
           <p class="subtitle">
-            Telemetría acelerada por GPU a 60 FPS, agrupación de procesos con menú contextual completo,
-            servicios Win32 SCM, Restart Manager para archivos bloqueados, historial escalonado de 15 min
-            y reglas automáticas. Cero telemetría externa.
+            Telemetría acelerada por GPU a 60 FPS, sensores opcionales PawnIO (temperaturas DTS por núcleo,
+            RAPL y tiempos de RAM), salud NVMe SMART, bandeja del sistema con panel rápido, servicios Win32 SCM,
+            Restart Manager e historial continuo de 15 min. Cero telemetría externa.
           </p>
           <div class="cta-row">
             <a
               class="btn-primary"
-              href="https://github.com/Patoma89/taskpulse/releases/download/v0.1.0/TaskPulse-v0.1.0-portable-win64.exe"
+              href="https://github.com/Patoma89/taskpulse/releases/download/v0.2.0/TaskPulse-v0.2.0-portable-win64.exe"
             >
-              Descargar Portable v0.1.0 (Windows x64)
+              Descargar Portable v0.2.0 (Windows x64)
             </a>
             <a class="btn-secondary" href="https://github.com/Patoma89/taskpulse/releases">
               Ver Releases
@@ -413,7 +413,7 @@
           <div class="meta-strip">
             <span>Windows 10 / 11 x64</span>
             <span>•</span>
-            <span>Mica Alt / Acrylic / Claro / Oscuro</span>
+            <span>Mica Alt / Acrylic / WinUI 3</span>
             <span>•</span>
             <span>Licencia MIT (0% telemetría)</span>
           </div>
@@ -421,7 +421,7 @@
 
         <div class="preview-card">
           <div class="preview-head">
-            <span>TaskPulse v0.1.0 · En vivo</span>
+            <span>TaskPulse v0.2.0 · En vivo</span>
             <span>WinUI 3 Fluent · GPUI</span>
           </div>
           <div class="tabs-mini">
@@ -430,9 +430,9 @@
             <span class="tab-chip">Servicios</span>
             <span class="tab-chip">Inicio</span>
             <span class="tab-chip">Conexiones</span>
-            <span class="tab-chip">Archivos en uso</span>
             <span class="tab-chip">Historial</span>
             <span class="tab-chip">Componentes</span>
+            <span class="tab-chip">Archivos en uso</span>
             <span class="tab-chip">Configuración</span>
           </div>
           <div class="metric-bars">
@@ -473,17 +473,17 @@
           </p>
         </div>
         <div class="card">
-          <h3>Historial multi-métrica escalonado</h3>
+          <h3>Historial fluido 60 FPS</h3>
           <p>
-            Gráfico temporal de CPU, Memoria, Disco, Red (MB/s o Mbps) y GPU con eje derecho superpuesto,
+            Gráfico temporal continuo de CPU, Memoria, Disco, Red (MB/s o Mbps) y GPU con eje derecho superpuesto,
             minimapa de 1/5/15 min y procesos más recientes con línea de tendencia.
           </p>
         </div>
         <div class="card">
-          <h3>Archivos en uso y Reglas</h3>
+          <h3>Rendimiento, PawnIO y NVMe SMART</h3>
           <p>
-            Identifica qué proceso bloquea cualquier archivo mediante Windows Restart Manager y crea reglas
-            automáticas de prioridad o eficiencia por ejecutable.
+            Detalle de CPU (CPUID, microcódigo, C-States, DTS/RAPL opcional vía PawnIO), memorias SMBIOS y tiempos
+            MCHBAR, atributos NVMe SMART en vivo, NVML GPU y panel rápido en la bandeja del sistema.
           </p>
         </div>
       </div>

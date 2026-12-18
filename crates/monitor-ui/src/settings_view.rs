@@ -5,67 +5,95 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use monitor_core::{reveal_in_explorer, settings_path};
+use monitor_core::{PawnIoState, reveal_in_explorer, settings_path};
 
 use crate::palette::{
-    AccentPreset, BackdropMode, UiPalette, card_shadow, render_toggle_switch, tabular_nums,
+    AccentPreset, BackdropMode, UiPalette, render_labeled_toggle_switch, tabular_nums,
 };
 use crate::{MonitorView, SettingsSection};
 
 impl MonitorView {
+    fn active_settings_section(&self) -> SettingsSection {
+        if let Some(pinned) = self.settings_scroll_pinned {
+            return pinned;
+        }
+        if self.settings_scroll_handle.children_count() < 10 {
+            return self.settings_section;
+        }
+        let offset = self.settings_scroll_handle.offset();
+        let max_offset = self.settings_scroll_handle.max_offset();
+        let viewport_top = self.settings_scroll_handle.bounds().top();
+        if max_offset.y > px(0.0) && offset.y <= -max_offset.y + px(8.0) {
+            return SettingsSection::ImportExport;
+        }
+        let probe_y = viewport_top - offset.y + px(56.0);
+        let mut best = 0usize;
+        for ix in 0..10 {
+            if let Some(b) = self.settings_scroll_handle.bounds_for_item(ix)
+                && b.top() <= probe_y
+            {
+                best = ix;
+            }
+        }
+        SettingsSection::from_index(best)
+    }
+
     pub(crate) fn render_settings(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.settings_query.trim().to_lowercase();
+        let active_section = self.active_settings_section();
 
-        let body: AnyElement = if !query.is_empty() {
-            self.render_settings_search_results(&query, p, cx)
-                .into_any_element()
+        let mut right_scroll = v_flex()
+            .id("settings-scroll")
+            .track_scroll(&self.settings_scroll_handle)
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .overflow_y_scroll()
+            .px_8()
+            .pt_4()
+            .pb(px(72.))
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                this.settings_scroll_pinned = None;
+                cx.notify();
+            }));
+
+        if !query.is_empty() {
+            right_scroll = right_scroll.child(self.render_settings_search_results(&query, p, cx));
         } else {
-            match self.settings_section {
-                SettingsSection::Appearance => {
-                    self.render_settings_appearance(p, cx).into_any_element()
-                }
-                SettingsSection::StartupTray => {
-                    self.render_settings_startup_tray(p, cx).into_any_element()
-                }
-                SettingsSection::Shortcuts => self.render_settings_shortcuts(p).into_any_element(),
-                SettingsSection::Permissions => {
-                    self.render_settings_permissions(p, cx).into_any_element()
-                }
-                SettingsSection::Animations => {
-                    self.render_settings_animations(p, cx).into_any_element()
-                }
-                SettingsSection::DataHistory => {
-                    self.render_settings_data_history(p, cx).into_any_element()
-                }
-                SettingsSection::AiAccess => self.render_settings_ai(p, cx).into_any_element(),
-                SettingsSection::Rules => self.render_settings_rules(p, cx).into_any_element(),
-                SettingsSection::Updates => self.render_settings_updates(p, cx).into_any_element(),
-                SettingsSection::ImportExport => {
-                    self.render_settings_import_export(p, cx).into_any_element()
-                }
-            }
-        };
+            right_scroll = right_scroll
+                .child(div().w_full().pt_1().child(self.render_settings_appearance(p, cx)))
+                .child(div().w_full().pt_6().child(self.render_settings_startup_tray(p, cx)))
+                .child(div().w_full().pt_6().child(self.render_settings_shortcuts(p)))
+                .child(div().w_full().pt_6().child(self.render_settings_permissions(p, cx)))
+                .child(div().w_full().pt_6().child(self.render_settings_animations(p, cx)))
+                .child(div().w_full().pt_6().child(self.render_settings_data_history(p, cx)))
+                .child(div().w_full().pt_6().child(self.render_settings_ai(p, cx)))
+                .child(div().w_full().pt_6().child(self.render_settings_rules(p, cx)))
+                .child(div().w_full().pt_6().child(self.render_settings_updates(p, cx)))
+                .child(div().w_full().pt_6().child(self.render_settings_import_export(p, cx)));
+        }
 
         h_flex()
             .size_full()
             .child(
                 v_flex()
-                    .w(px(244.))
+                    .w(px(236.))
                     .h_full()
                     .flex_shrink_0()
-                    .p_3()
-                    .gap_2()
-                    .bg(p.shell_bg.alpha(0.45))
+                    .px_3()
+                    .py_4()
+                    .gap_2p5()
                     .border_r_1()
-                    .border_color(p.border_subtle)
+                    .border_color(settings_divider_color(p))
                     .child(Input::new(&self.settings_search_input))
                     .child(
                         v_flex()
-                            .gap_0p5()
+                            .gap(px(2.))
                             .pt_1()
                             .child(self.settings_nav_item(
                                 "set-app",
                                 SettingsSection::Appearance,
+                                active_section,
                                 IconName::Globe,
                                 "Idioma y apariencia",
                                 p,
@@ -74,6 +102,7 @@ impl MonitorView {
                             .child(self.settings_nav_item(
                                 "set-tray",
                                 SettingsSection::StartupTray,
+                                active_section,
                                 IconName::Power,
                                 "Inicio y bandeja",
                                 p,
@@ -82,6 +111,7 @@ impl MonitorView {
                             .child(self.settings_nav_item(
                                 "set-keys",
                                 SettingsSection::Shortcuts,
+                                active_section,
                                 IconName::Keyboard,
                                 "Atajos de teclado",
                                 p,
@@ -90,6 +120,7 @@ impl MonitorView {
                             .child(self.settings_nav_item(
                                 "set-perm",
                                 SettingsSection::Permissions,
+                                active_section,
                                 IconName::Shield,
                                 "Permisos",
                                 p,
@@ -98,6 +129,7 @@ impl MonitorView {
                             .child(self.settings_nav_item(
                                 "set-anim",
                                 SettingsSection::Animations,
+                                active_section,
                                 IconName::Sparkles,
                                 "Animaciones",
                                 p,
@@ -106,6 +138,7 @@ impl MonitorView {
                             .child(self.settings_nav_item(
                                 "set-data",
                                 SettingsSection::DataHistory,
+                                active_section,
                                 IconName::Database,
                                 "Datos e historial",
                                 p,
@@ -114,6 +147,7 @@ impl MonitorView {
                             .child(self.settings_nav_item(
                                 "set-ai",
                                 SettingsSection::AiAccess,
+                                active_section,
                                 IconName::Bot,
                                 "Acceso de IA",
                                 p,
@@ -122,6 +156,7 @@ impl MonitorView {
                             .child(self.settings_nav_item(
                                 "set-rules",
                                 SettingsSection::Rules,
+                                active_section,
                                 IconName::Zap,
                                 "Reglas",
                                 p,
@@ -130,6 +165,7 @@ impl MonitorView {
                             .child(self.settings_nav_item(
                                 "set-upd",
                                 SettingsSection::Updates,
+                                active_section,
                                 IconName::Download,
                                 "Actualizaciones",
                                 p,
@@ -138,6 +174,7 @@ impl MonitorView {
                             .child(self.settings_nav_item(
                                 "set-io",
                                 SettingsSection::ImportExport,
+                                active_section,
                                 IconName::Folder,
                                 "Importación y exportación",
                                 p,
@@ -147,19 +184,17 @@ impl MonitorView {
             )
             .child(
                 v_flex()
-                    .id("settings-scroll")
                     .flex_1()
                     .h_full()
                     .min_w_0()
-                    .overflow_y_scroll()
-                    .p_6()
-                    .gap_3()
                     .when_some(self.settings_feedback.as_ref(), |col, (ok, msg)| {
                         let tone = if *ok { p.success } else { p.danger };
                         col.child(
                             h_flex()
-                                .max_w(px(880.))
-                                .px_3()
+                                .mx_8()
+                                .mt_4()
+                                .max_w(px(1040.))
+                                .px_3p5()
                                 .py_2()
                                 .rounded(px(8.))
                                 .bg(tone.alpha(0.10))
@@ -182,43 +217,52 @@ impl MonitorView {
                                 ),
                         )
                     })
-                    .child(body),
+                    .child(right_scroll),
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn settings_nav_item(
         &self,
         id: &'static str,
         section: SettingsSection,
+        active_section: SettingsSection,
         icon: IconName,
         label: &'static str,
         p: UiPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active = self.settings_section == section && self.settings_query.trim().is_empty();
+        let active = active_section == section && self.settings_query.trim().is_empty();
+
+        let nav_active_bg = if p.is_dark {
+            hsla(0., 0., 1., 0.065)
+        } else {
+            hsla(0., 0., 0., 0.05)
+        };
+        let nav_hover_bg = if p.is_dark {
+            hsla(0., 0., 1., 0.045)
+        } else {
+            hsla(0., 0., 0., 0.035)
+        };
 
         h_flex()
             .id(id)
-            .h(px(34.))
+            .h(px(36.))
             .px_2p5()
-            .rounded(px(8.))
+            .rounded(px(6.))
             .bg(if active {
-                p.surface
+                nav_active_bg
             } else {
                 gpui_kit::transparent_black()
             })
-            .border_1()
-            .border_color(if active {
-                p.border_subtle
-            } else {
-                gpui_kit::transparent_black()
-            })
-            .hover(move |s| s.bg(p.surface_hover))
+            .hover(move |s| s.bg(nav_hover_bg))
             .cursor_pointer()
             .items_center()
             .gap_2p5()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.settings_section = section;
+                this.settings_scroll_pinned = Some(section);
+                this.settings_scroll_handle.scroll_to_top_of_item(section.index());
                 cx.notify();
             }))
             .child(
@@ -235,7 +279,7 @@ impl MonitorView {
             .child(
                 Icon::new(icon)
                     .size(px(15.))
-                    .text_color(if active { p.accent } else { p.text_muted }),
+                    .text_color(if active { p.text_primary } else { p.text_muted }),
             )
             .child(
                 div()
@@ -300,6 +344,11 @@ impl MonitorView {
             );
         }
 
+        let seg_bg = settings_segmented_bg(p);
+        let seg_active = settings_segmented_active_bg(p);
+        let seg_hover = settings_card_hover(p);
+        let seg_border = settings_card_border(p);
+
         let mut backdrop_pills: Vec<AnyElement> = Vec::new();
         for mode in [BackdropMode::MicaAlt, BackdropMode::Acrylic, BackdropMode::Opaque] {
             let active = self.backdrop_mode == mode;
@@ -310,11 +359,11 @@ impl MonitorView {
                     .py_1()
                     .rounded(px(5.))
                     .bg(if active {
-                        p.surface_elevated
+                        seg_active
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .hover(move |s| s.bg(p.surface_hover))
+                    .hover(move |s| s.bg(seg_hover))
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(if active {
@@ -336,8 +385,8 @@ impl MonitorView {
         }
 
         v_flex()
-            .gap_2p5()
-            .max_w(px(880.))
+            .gap(px(4.))
+            .max_w(px(1040.))
             .child(settings_header("Idioma y apariencia", p))
             .child(settings_card(
                 IconName::Globe,
@@ -353,10 +402,10 @@ impl MonitorView {
                 p,
                 h_flex()
                     .p(px(2.))
-                    .rounded(px(7.))
-                    .bg(p.canvas_bg)
+                    .rounded(px(6.))
+                    .bg(seg_bg)
                     .border_1()
-                    .border_color(p.border_subtle)
+                    .border_color(seg_border)
                     .gap(px(2.))
                     .child(theme_pill("cfg-th-light", "Claro", !self.is_dark, p, cx, false))
                     .child(theme_pill("cfg-th-dark", "Oscuro", self.is_dark, p, cx, true)),
@@ -368,10 +417,10 @@ impl MonitorView {
                 p,
                 h_flex()
                     .p(px(2.))
-                    .rounded(px(7.))
-                    .bg(p.canvas_bg)
+                    .rounded(px(6.))
+                    .bg(seg_bg)
                     .border_1()
-                    .border_color(p.border_subtle)
+                    .border_color(seg_border)
                     .gap(px(2.))
                     .children(backdrop_pills),
             ))
@@ -439,7 +488,7 @@ impl MonitorView {
                 "Resumen de recursos en Procesos",
                 "Muestra u oculta la tira superior de 5 gráficos en vivo sobre la lista de procesos.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-res-strip",
                     s.show_process_strip,
                     true,
@@ -456,7 +505,7 @@ impl MonitorView {
                 "Agrupar procesos por aplicación",
                 "Combina múltiples instancias del mismo ejecutable en una fila expandible.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-grouped",
                     self.grouped_view,
                     true,
@@ -471,7 +520,7 @@ impl MonitorView {
                 "Mostrar panel lateral \"Este PC\"",
                 "Muestra el resumen del hardware del equipo a la derecha cuando no hay selección.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-pc-panel",
                     self.show_pc_panel,
                     true,
@@ -486,7 +535,7 @@ impl MonitorView {
                 "Barra de estado inferior",
                 "Muestra subprocesos, identificadores, caché del sistema y control de pausa.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-status-bar",
                     s.show_status_bar,
                     true,
@@ -504,15 +553,15 @@ impl MonitorView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         v_flex()
-            .gap_2p5()
-            .max_w(px(880.))
+            .gap(px(4.))
+            .max_w(px(1040.))
             .child(settings_header("Inicio y bandeja", p))
             .child(settings_card(
                 IconName::Power,
                 "Iniciar automáticamente con Windows",
                 "Registra TaskPulse en HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run para el usuario actual.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-autostart",
                     self.autostart_enabled,
                     true,
@@ -527,7 +576,7 @@ impl MonitorView {
                 "Mantener en la bandeja al cerrar",
                 "Conserva el muestreo y el registro de historial activo al ocultar la ventana.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-tray-close",
                     self.settings.tray_keep_on_close,
                     true,
@@ -562,7 +611,7 @@ impl MonitorView {
                 "Confirmar antes de finalizar tarea",
                 "Preferencia de seguridad para acciones de terminación rápida sobre procesos.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-confirm-kill",
                     self.settings.confirm_end_task,
                     true,
@@ -587,35 +636,25 @@ impl MonitorView {
         ];
 
         v_flex()
-            .gap_2p5()
-            .max_w(px(880.))
-            .child(settings_header("Atajos y controles rápidos", p))
+            .gap(px(4.))
+            .max_w(px(1040.))
+            .child(settings_header("Atajos de teclado", p))
             .children(rows.into_iter().map(|(keys, desc)| {
+                let hover_bg = settings_card_hover(p);
                 h_flex()
                     .w_full()
                     .px_4()
-                    .py_3()
-                    .rounded(px(10.))
-                    .bg(p.surface)
+                    .py_3p5()
+                    .rounded(px(8.))
+                    .bg(settings_card_bg(p))
+                    .hover(move |s| s.bg(hover_bg))
                     .border_1()
-                    .border_color(p.border_subtle)
+                    .border_color(settings_card_border(p))
                     .items_center()
                     .justify_between()
                     .gap_4()
                     .child(div().text_xs().text_color(p.text_secondary).child(desc))
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(6.))
-                            .bg(p.surface_elevated)
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child(keys),
-                    )
+                    .child(pill_tag(keys, p))
             }))
     }
 
@@ -626,274 +665,274 @@ impl MonitorView {
     ) -> impl IntoElement {
         let s = &self.settings;
 
+        let pawn_st = &self.snapshot.sensors.pawnio_status;
+        let (badge_text, badge_ok) = match pawn_st.state {
+            PawnIoState::Connected => (
+                match &pawn_st.version {
+                    Some(v) => format!("Conectado · PawnIO {v}"),
+                    None => "Conectado · PawnIO".to_string(),
+                },
+                true,
+            ),
+            PawnIoState::Downloading => ("Descargando módulos...".to_string(), false),
+            PawnIoState::ModulesMissing => ("Faltan módulos".to_string(), false),
+            PawnIoState::AccessDenied => ("Requiere administrador".to_string(), false),
+            PawnIoState::DriverNotInstalled => ("No instalado".to_string(), false),
+            PawnIoState::Disabled => ("Desactivado".to_string(), false),
+        };
+        let bottom_note = match pawn_st.state {
+            PawnIoState::Connected => {
+                if pawn_st.active_modules.is_empty() {
+                    "Controlador PawnIO activo.".to_string()
+                } else {
+                    format!("Módulos activos: {}", pawn_st.active_modules.join(" · "))
+                }
+            }
+            PawnIoState::ModulesMissing => {
+                format!("Descarga los módulos firmados en {}.", pawn_st.modules_dir)
+            }
+            PawnIoState::AccessDenied => {
+                "Reinicia TaskPulse como Administrador para acceder al controlador PawnIO.".to_string()
+            }
+            PawnIoState::DriverNotInstalled => pawn_st
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Instala el controlador PawnIO para activar MSR/IMC.".to_string()),
+            PawnIoState::Downloading => {
+                "Descargando módulos oficiales desde PawnIO.Modules...".to_string()
+            }
+            PawnIoState::Disabled => {
+                "Activarlo lee temperatura real DTS, potencia RAPL, placa base y tiempos de RAM."
+                    .to_string()
+            }
+        };
+        let can_download = s.kernel_sensors_enabled
+            && matches!(
+                pawn_st.state,
+                PawnIoState::ModulesMissing | PawnIoState::Connected
+            );
+        let is_downloading = pawn_st.state == PawnIoState::Downloading;
+
         v_flex()
-            .gap_2p5()
-            .max_w(px(880.))
+            .gap(px(4.))
+            .max_w(px(1040.))
             .child(settings_header("Permisos", p))
-            .child(
-                v_flex()
+            .child(settings_expander_card(
+                IconName::Shield,
+                "Ejecutar como administrador",
+                "Autoriza ejecutar TaskPulse elevado desde el inicio de sesión y accesos directos para controlar todos los procesos.",
+                status_badge_pill(
+                    if self.is_elevated {
+                        "Administrador"
+                    } else {
+                        "Estándar"
+                    },
+                    self.is_elevated,
+                    p,
+                ),
+                h_flex()
                     .w_full()
-                    .p_3p5()
-                    .rounded(px(10.))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .shadow(card_shadow(p.is_dark))
-                    .gap_2p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
                     .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(card_icon_box(IconName::Shield, p))
-                                    .child(card_title_desc(
-                                        "Ejecutar como administrador",
-                                        "Autoriza ejecutar TaskPulse elevado desde el inicio de sesión y accesos directos para controlar todos los procesos.",
-                                        p,
-                                    )),
-                            )
-                            .child(status_badge_pill(
-                                if self.is_elevated {
-                                    "Administrador"
-                                } else {
-                                    "Estándar"
-                                },
-                                self.is_elevated,
-                                p,
-                            )),
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(if self.is_elevated {
+                                "Proceso actual: administrador · Control total de Win32 habilitado."
+                            } else {
+                                "Proceso actual: estándar · Reinicia elevado para gestionar servicios protegidos o IFEO."
+                            }),
                     )
                     .child(
                         h_flex()
-                            .w_full()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(p.border_subtle.alpha(0.65))
                             .items_center()
-                            .justify_between()
-                            .gap_3()
+                            .gap_2p5()
+                            .when(!self.is_elevated, |r| {
+                                r.child(
+                                    Button::new("perm-relaunch")
+                                        .xsmall()
+                                        .primary()
+                                        .label("Reiniciar como administrador")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_relaunch_admin(cx);
+                                        })),
+                                )
+                            })
+                            .child(render_labeled_toggle_switch(
+                                "perm-admin-pref",
+                                s.run_as_admin_on_startup,
+                                true,
+                                p,
+                                cx.listener(|this, _, _, cx| {
+                                    this.update_setting(cx, |st| {
+                                        st.run_as_admin_on_startup = !st.run_as_admin_on_startup
+                                    });
+                                }),
+                            )),
+                    ),
+                p,
+            ))
+            .child(settings_expander_card(
+                IconName::Shield,
+                "Servicio de telemetría Win32 nativo",
+                "TaskPulse recopila telemetría directamente mediante APIs Win32, DXGI, IP Helper, SCM y Restart Manager sin instalar servicios externos.",
+                status_badge_pill("Conectado · Nativo", true, p),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("100% clean-room bajo licencia MIT, sin controladores invasivos."),
+                    )
+                    .child(
+                        Button::new("perm-refresh-svc")
+                            .xsmall()
+                            .secondary()
+                            .label("Actualizar estado")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_permissions_status(cx);
+                            })),
+                    ),
+                p,
+            ))
+            .child(settings_expander_card(
+                IconName::Zap,
+                "Sensores del kernel (PawnIO)",
+                "Lee temperatura CPU (DTS), potencia RAPL, chipset/placa base y temporizaciones DRAM mediante el controlador firmado PawnIO.",
+                h_flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(status_badge_pill(badge_text, badge_ok, p))
+                    .child(render_labeled_toggle_switch(
+                        "perm-kernel-sens",
+                        s.kernel_sensors_enabled,
+                        true,
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            let next = !this.settings.kernel_sensors_enabled;
+                            this.set_kernel_sensors_enabled(next, cx);
+                        }),
+                    )),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .truncate()
+                            .child(bottom_note),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .when(can_download && !is_downloading, |r| {
+                                r.child(
+                                    Button::new("perm-pawnio-dl")
+                                        .xsmall()
+                                        .secondary()
+                                        .label("Descargar módulos")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_download_pawnio_modules(cx);
+                                        })),
+                                )
+                            })
+                            .when(s.kernel_sensors_enabled && !is_downloading, |r| {
+                                r.child(
+                                    Button::new("perm-pawnio-reconn")
+                                        .xsmall()
+                                        .secondary()
+                                        .label("Reconectar")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_reconnect_pawnio(cx);
+                                        })),
+                                )
+                            })
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(if self.is_elevated {
-                                        "Proceso actual: administrador · Control total de Win32 habilitado."
-                                    } else {
-                                        "Proceso actual: estándar · Reinicia elevado para gestionar servicios protegidos o IFEO."
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .when(!self.is_elevated, |r| {
-                                        r.child(
-                                            Button::new("perm-relaunch")
-                                                .xsmall()
-                                                .primary()
-                                                .label("Reiniciar como administrador")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.trigger_relaunch_admin(cx);
-                                                })),
-                                        )
-                                    })
-                                    .child(render_toggle_switch(
-                                        "perm-admin-pref",
-                                        s.run_as_admin_on_startup,
-                                        true,
-                                        p,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.update_setting(cx, |st| {
-                                                st.run_as_admin_on_startup =
-                                                    !st.run_as_admin_on_startup
-                                            });
-                                        }),
-                                    )),
+                                Button::new("perm-pawnio-web")
+                                    .xsmall()
+                                    .secondary()
+                                    .icon(Icon::new(IconName::ExternalLink))
+                                    .label("Sitio web de PawnIO")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_external_link("https://pawnio.eu/", cx);
+                                    })),
                             ),
                     ),
-            )
-            .child(
-                v_flex()
+                p,
+            ))
+            .child(settings_expander_card(
+                IconName::Keyboard,
+                "Sustituir el Administrador de tareas",
+                "Hace que Ctrl+Shift+Esc y otros accesos al Administrador de tareas de Windows abran TaskPulse automáticamente.",
+                status_badge_pill(
+                    if self.taskmgr_replaced {
+                        "Sustituido por TaskPulse"
+                    } else {
+                        "Se utiliza el Administrador de tareas de Windows"
+                    },
+                    self.taskmgr_replaced,
+                    p,
+                ),
+                h_flex()
                     .w_full()
-                    .p_3p5()
-                    .rounded(px(10.))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .shadow(card_shadow(p.is_dark))
-                    .gap_2p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
+                            .gap_2()
                             .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(card_icon_box(IconName::Shield, p))
-                                    .child(card_title_desc(
-                                        "Servicio de telemetría Win32 nativo",
-                                        "TaskPulse recopila telemetría directamente mediante APIs Win32, DXGI, IP Helper, SCM y Restart Manager sin instalar servicios externos.",
-                                        p,
-                                    )),
-                            )
-                            .child(status_badge_pill("Conectado · Nativo", true, p)),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(p.border_subtle.alpha(0.65))
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("100% clean-room bajo licencia MIT, sin controladores invasivos."),
-                            )
-                            .child(
-                                Button::new("perm-refresh-svc")
+                                Button::new("perm-tm-refresh")
                                     .xsmall()
                                     .secondary()
                                     .label("Actualizar estado")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_permissions_status(cx);
                                     })),
-                            ),
-                    ),
-            )
-            .child(settings_card(
-                IconName::Zap,
-                "Sensores del kernel (PawnIO)",
-                "Lectura avanzada de temperaturas y voltajes por núcleo si cuentas con el controlador PawnIO instalado en el sistema.",
-                p,
-                h_flex()
-                    .items_center()
-                    .gap_2p5()
-                    .child(
-                        Button::new("perm-pawnio-web")
-                            .xsmall()
-                            .secondary()
-                            .icon(Icon::new(IconName::ExternalLink))
-                            .label("Sitio web de PawnIO")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_external_link("https://pawnio.eu/", cx);
-                            })),
-                    )
-                    .child(render_toggle_switch(
-                        "perm-kernel-sens",
-                        s.kernel_sensors_enabled,
-                        true,
-                        p,
-                        cx.listener(|this, _, _, cx| {
-                            this.update_setting(cx, |st| {
-                                st.kernel_sensors_enabled = !st.kernel_sensors_enabled
-                            });
-                        }),
-                    )),
-            ))
-            .child(
-                v_flex()
-                    .w_full()
-                    .p_3p5()
-                    .rounded(px(10.))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .shadow(card_shadow(p.is_dark))
-                    .gap_2p5()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(card_icon_box(IconName::Keyboard, p))
-                                    .child(card_title_desc(
-                                        "Sustituir el Administrador de tareas",
-                                        "Hace que Ctrl+Shift+Esc y otros accesos al Administrador de tareas de Windows abran TaskPulse automáticamente.",
-                                        p,
-                                    )),
                             )
-                            .child(status_badge_pill(
-                                if self.taskmgr_replaced {
-                                    "Sustituido por TaskPulse"
-                                } else {
-                                    "Administrador de Windows activo"
-                                },
-                                self.taskmgr_replaced,
-                                p,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(p.border_subtle.alpha(0.65))
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("perm-tm-refresh")
-                                            .xsmall()
-                                            .secondary()
-                                            .label("Actualizar estado")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.refresh_permissions_status(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("perm-tm-toggle")
-                                            .xsmall()
-                                            .with_variant(if self.taskmgr_replaced {
-                                                gpui_kit::component::button::ButtonVariant::Danger
-                                            } else {
-                                                gpui_kit::component::button::ButtonVariant::Primary
-                                            })
-                                            .label(if self.taskmgr_replaced {
-                                                "Desactivar sustitución"
-                                            } else {
-                                                "Activar sustitución"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_taskmgr_replacement(cx);
-                                            })),
-                                    ),
+                                Button::new("perm-tm-toggle")
+                                    .xsmall()
+                                    .with_variant(if self.taskmgr_replaced {
+                                        gpui_kit::component::button::ButtonVariant::Danger
+                                    } else {
+                                        gpui_kit::component::button::ButtonVariant::Primary
+                                    })
+                                    .label(if self.taskmgr_replaced {
+                                        "Desactivar sustitución"
+                                    } else {
+                                        "Activar sustitución"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_taskmgr_replacement(cx);
+                                    })),
                             )
                             .child(
                                 Button::new("perm-tm-open-win")
                                     .xsmall()
-                                    .ghost()
+                                    .secondary()
                                     .icon(Icon::new(IconName::ExternalLink))
-                                    .label("Abrir temporalmente el Administrador de Windows")
+                                    .label("Abrir temporalmente el Administrador de tareas de Windows")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.launch_windows_taskmgr(cx);
                                     })),
                             ),
                     ),
-            )
+                p,
+            ))
     }
 
     fn render_settings_animations(
@@ -908,6 +947,11 @@ impl MonitorView {
             gpu_opts.push(("primary", gpu.name.clone()));
         }
 
+        let seg_bg = settings_segmented_bg(p);
+        let seg_active = settings_segmented_active_bg(p);
+        let seg_hover = settings_card_hover(p);
+        let seg_border = settings_card_border(p);
+
         let mut gpu_pills: Vec<AnyElement> = Vec::new();
         for (idx, (key, label)) in gpu_opts.into_iter().enumerate() {
             let active = s.render_gpu == key;
@@ -920,11 +964,11 @@ impl MonitorView {
                     .max_w(px(210.))
                     .truncate()
                     .bg(if active {
-                        p.surface_elevated
+                        seg_active
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .hover(move |st| st.bg(p.surface_hover))
+                    .hover(move |st| st.bg(seg_hover))
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(if active {
@@ -946,15 +990,15 @@ impl MonitorView {
         }
 
         v_flex()
-            .gap_2p5()
-            .max_w(px(880.))
+            .gap(px(4.))
+            .max_w(px(1040.))
             .child(settings_header("Animaciones", p))
             .child(settings_card(
                 IconName::Monitor,
                 "Transiciones de ventana",
                 "Fundido suave al mostrar, ocultar, minimizar o restaurar la ventana de TaskPulse.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-win-trans",
                     s.window_transitions_enabled,
                     true,
@@ -971,7 +1015,7 @@ impl MonitorView {
                 "Animaciones de la interfaz",
                 "Transiciones de pestañas, indicador deslizante de selección y micro-animaciones.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-ui-anim",
                     s.ui_animations_enabled,
                     true,
@@ -1009,7 +1053,7 @@ impl MonitorView {
                 "Aceleración por hardware",
                 "Usa GPUI sobre DirectX/GPU para dibujar las curvas Bézier y tablas sin cargar la CPU.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-hw-accel",
                     s.hardware_acceleration,
                     true,
@@ -1028,10 +1072,10 @@ impl MonitorView {
                 p,
                 h_flex()
                     .p(px(2.))
-                    .rounded(px(7.))
-                    .bg(p.canvas_bg)
+                    .rounded(px(6.))
+                    .bg(seg_bg)
                     .border_1()
-                    .border_color(p.border_subtle)
+                    .border_color(seg_border)
                     .gap(px(2.))
                     .children(gpu_pills),
             ))
@@ -1040,7 +1084,7 @@ impl MonitorView {
                 "Mostrar cuadrícula en gráficos",
                 "Muestra líneas de referencia horizontales y verticales en Historial y Rendimiento.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-chart-grid",
                     s.show_chart_grid,
                     true,
@@ -1060,6 +1104,11 @@ impl MonitorView {
         let s = &self.settings;
         let recorded = self.snapshot.history.cpu_percent.len();
 
+        let seg_bg = settings_segmented_bg(p);
+        let seg_active = settings_segmented_active_bg(p);
+        let seg_hover = settings_card_hover(p);
+        let seg_border = settings_card_border(p);
+
         let mut interval_pills: Vec<AnyElement> = Vec::new();
         for (ms, label) in [(500u64, "0.5 s"), (1000, "1 s"), (2000, "2 s"), (5000, "5 s")] {
             let active = s.sample_interval_ms == ms;
@@ -1070,11 +1119,11 @@ impl MonitorView {
                     .py_1()
                     .rounded(px(5.))
                     .bg(if active {
-                        p.surface_elevated
+                        seg_active
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .hover(move |st| st.bg(p.surface_hover))
+                    .hover(move |st| st.bg(seg_hover))
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(if active {
@@ -1095,7 +1144,8 @@ impl MonitorView {
             );
         }
 
-        let check_items: &[(&str, &str, bool, Option<fn(&mut monitor_core::AppSettings)>)] = &[
+        type CheckItem<'a> = (&'a str, &'a str, bool, Option<fn(&mut monitor_core::AppSettings)>);
+        let check_items: &[CheckItem<'_>] = &[
             (
                 "Lecturas del sistema",
                 "Totales de CPU, memoria, discos, red y GPU (siempre activo)",
@@ -1200,7 +1250,7 @@ impl MonitorView {
                         .border_color(if checked {
                             p.accent
                         } else {
-                            p.border_strong
+                            p.border_subtle
                         })
                         .flex()
                         .items_center()
@@ -1257,8 +1307,8 @@ impl MonitorView {
         }
 
         v_flex()
-            .gap_2p5()
-            .max_w(px(880.))
+            .gap(px(4.))
+            .max_w(px(1040.))
             .child(settings_header("Datos e historial", p))
             .child(settings_card(
                 IconName::Clock,
@@ -1267,10 +1317,10 @@ impl MonitorView {
                 p,
                 h_flex()
                     .p(px(2.))
-                    .rounded(px(7.))
-                    .bg(p.canvas_bg)
+                    .rounded(px(6.))
+                    .bg(seg_bg)
                     .border_1()
-                    .border_color(p.border_subtle)
+                    .border_color(seg_border)
                     .gap(px(2.))
                     .children(interval_pills),
             ))
@@ -1338,7 +1388,7 @@ impl MonitorView {
                 "Registrar historial",
                 "Almacena métricas e historial de procesos en memoria solo en este equipo (hasta 15 min).",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-rec-hist",
                     s.record_history_enabled,
                     true,
@@ -1353,37 +1403,41 @@ impl MonitorView {
             .child(
                 v_flex()
                     .w_full()
-                    .p_4()
-                    .rounded(px(10.))
-                    .bg(p.surface)
+                    .rounded(px(8.))
+                    .bg(settings_card_bg(p))
                     .border_1()
-                    .border_color(p.border_subtle)
-                    .shadow(card_shadow(p.is_dark))
-                    .gap_2p5()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child("Qué registrar"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("Selecciona qué categorías de telemetría se conservan en el búfer de sesión."),
-                            ),
-                    )
+                    .border_color(settings_card_border(p))
+                    .overflow_hidden()
                     .child(
                         h_flex()
                             .w_full()
-                            .items_start()
+                            .px_4()
+                            .py_3p5()
+                            .items_center()
                             .gap_4()
-                            .child(v_flex().flex_1().min_w_0().gap_1().children(left_checks))
-                            .child(v_flex().flex_1().min_w_0().gap_1().children(right_checks)),
+                            .child(card_icon_box(IconName::SlidersHorizontal, p))
+                            .child(card_title_desc(
+                                "Qué registrar",
+                                "Selecciona qué categorías de telemetría se conservan en el búfer de sesión.",
+                                p,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .border_t_1()
+                            .border_color(settings_divider_color(p))
+                            .pl(px(54.))
+                            .pr_4()
+                            .py_3()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_start()
+                                    .gap_4()
+                                    .child(v_flex().flex_1().min_w_0().gap_1().children(left_checks))
+                                    .child(v_flex().flex_1().min_w_0().gap_1().children(right_checks)),
+                            ),
                     ),
             )
             .child(settings_card(
@@ -1424,8 +1478,8 @@ impl MonitorView {
 
     fn render_settings_ai(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .gap_2p5()
-            .max_w(px(880.))
+            .gap(px(4.))
+            .max_w(px(1040.))
             .child(settings_header("Acceso de IA", p))
             .child(settings_card(
                 IconName::Bot,
@@ -1445,7 +1499,7 @@ impl MonitorView {
                                 this.open_external_link("https://github.com/Patoma89/taskpulse", cx);
                             })),
                     )
-                    .child(render_toggle_switch(
+                    .child(render_labeled_toggle_switch(
                         "cfg-ai-mcp",
                         self.settings.ai_mcp_enabled,
                         true,
@@ -1607,24 +1661,24 @@ impl MonitorView {
         }
 
         v_flex()
-            .gap_2p5()
-            .max_w(px(880.))
+            .gap(px(4.))
+            .max_w(px(1040.))
             .child(settings_header("Reglas", p))
             .child(
                 v_flex()
                     .w_full()
-                    .p_4()
-                    .rounded(px(10.))
-                    .bg(p.surface)
+                    .rounded(px(8.))
+                    .bg(settings_card_bg(p))
                     .border_1()
-                    .border_color(p.border_subtle)
-                    .shadow(card_shadow(p.is_dark))
-                    .gap_3()
+                    .border_color(settings_card_border(p))
+                    .overflow_hidden()
                     .child(
                         h_flex()
                             .w_full()
+                            .px_4()
+                            .py_3p5()
                             .items_center()
-                            .gap_3()
+                            .gap_4()
                             .child(card_icon_box(IconName::Zap, p))
                             .child(card_title_desc(
                                 "Establecer automáticamente la prioridad o el modo de eficiencia al iniciar un programa",
@@ -1633,41 +1687,51 @@ impl MonitorView {
                             )),
                     )
                     .child(
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.rule_process_input)))
+                            .border_t_1()
+                            .border_color(settings_divider_color(p))
+                            .pl(px(54.))
+                            .pr_4()
+                            .py_3()
+                            .gap_2p5()
                             .child(
                                 h_flex()
-                                    .p(px(2.))
-                                    .rounded(px(7.))
-                                    .bg(p.canvas_bg)
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .gap(px(2.))
-                                    .children(draft_pills),
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.rule_process_input)))
+                                    .child(
+                                        h_flex()
+                                            .p(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(settings_segmented_bg(p))
+                                            .border_1()
+                                            .border_color(settings_card_border(p))
+                                            .gap(px(2.))
+                                            .children(draft_pills),
+                                    )
+                                    .child(
+                                        Button::new("rule-add-btn")
+                                            .small()
+                                            .primary()
+                                            .label("Añadir")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.add_process_rule(window, cx);
+                                            })),
+                                    ),
                             )
-                            .child(
-                                Button::new("rule-add-btn")
-                                    .small()
-                                    .primary()
-                                    .label("Añadir")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_process_rule(window, cx);
-                                    })),
-                            ),
-                    )
-                    .when(!rule_rows.is_empty(), |card| {
-                        card.child(v_flex().w_full().gap_1p5().children(rule_rows))
-                    }),
+                            .when(!rule_rows.is_empty(), |card| {
+                                card.child(v_flex().w_full().gap_1p5().children(rule_rows))
+                            }),
+                    ),
             )
             .child(settings_card(
                 IconName::EyeOff,
                 "Ocultar procesos inactivos por defecto",
                 "Muestra únicamente los procesos con actividad de CPU o disco en curso.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "cfg-active-only",
                     self.active_only,
                     true,
@@ -1680,11 +1744,12 @@ impl MonitorView {
             .child(
                 v_flex()
                     .w_full()
-                    .p_4()
-                    .rounded(px(10.))
-                    .bg(p.surface)
+                    .px_4()
+                    .py_3p5()
+                    .rounded(px(8.))
+                    .bg(settings_card_bg(p))
                     .border_1()
-                    .border_color(p.border_subtle)
+                    .border_color(settings_card_border(p))
                     .gap_2()
                     .child(
                         div()
@@ -1706,11 +1771,12 @@ impl MonitorView {
             .child(
                 v_flex()
                     .w_full()
-                    .p_4()
-                    .rounded(px(10.))
-                    .bg(p.surface)
+                    .px_4()
+                    .py_3p5()
+                    .rounded(px(8.))
+                    .bg(settings_card_bg(p))
                     .border_1()
-                    .border_color(p.border_subtle)
+                    .border_color(settings_card_border(p))
                     .gap_2()
                     .child(
                         div()
@@ -1735,13 +1801,13 @@ impl MonitorView {
         let s = &self.settings;
 
         v_flex()
-            .gap_2p5()
-            .max_w(px(880.))
+            .gap(px(4.))
+            .max_w(px(1040.))
             .child(settings_header("Actualizaciones", p))
             .child(settings_card(
                 IconName::Download,
                 "TaskPulse está actualizado",
-                "Versión actual 0.1.0 · Estable · Suite Pulse (github.com/Patoma89/taskpulse)",
+                "Versión actual 0.2.0 · Estable · Suite Pulse (github.com/Patoma89/taskpulse)",
                 p,
                 Button::new("upd-check")
                     .small()
@@ -1760,7 +1826,7 @@ impl MonitorView {
                 "Buscar actualizaciones automáticamente",
                 "Comprueba nuevas versiones en GitHub Releases y Patoma89 App Center.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "upd-auto",
                     s.auto_check_updates,
                     true,
@@ -1777,7 +1843,7 @@ impl MonitorView {
                 "Notificar las nuevas versiones",
                 "Muestra un aviso cuando haya una compilación más reciente en Suite Pulse.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "upd-notify",
                     s.notify_updates,
                     true,
@@ -1807,7 +1873,7 @@ impl MonitorView {
                                 );
                             })),
                     )
-                    .child(render_toggle_switch(
+                    .child(render_labeled_toggle_switch(
                         "upd-show-notes",
                         s.show_changelog_after_update,
                         true,
@@ -1852,7 +1918,7 @@ impl MonitorView {
                 "Recordatorio de estrella",
                 "Muestra discretamente un enlace para apoyar a TaskPulse con una estrella en GitHub.",
                 p,
-                render_toggle_switch(
+                render_labeled_toggle_switch(
                     "upd-star",
                     s.star_reminder_enabled,
                     true,
@@ -1874,8 +1940,8 @@ impl MonitorView {
         let path_str = settings_path().to_string_lossy().to_string();
 
         v_flex()
-            .gap_2p5()
-            .max_w(px(880.))
+            .gap(px(4.))
+            .max_w(px(1040.))
             .child(settings_header("Importación y exportación", p))
             .child(settings_card(
                 IconName::Folder,
@@ -2010,16 +2076,17 @@ impl MonitorView {
         }
 
         v_flex()
-            .gap_5()
-            .max_w(px(880.))
+            .gap_3()
+            .max_w(px(1040.))
             .when(results.is_empty(), |col| {
                 col.child(
                     div()
-                        .p_4()
-                        .rounded(px(10.))
-                        .bg(p.surface)
+                        .px_4()
+                        .py_3p5()
+                        .rounded(px(8.))
+                        .bg(settings_card_bg(p))
                         .border_1()
-                        .border_color(p.border_subtle)
+                        .border_color(settings_card_border(p))
                         .text_sm()
                         .text_color(p.text_muted)
                         .child("No se encontraron opciones de configuración para esa búsqueda."),
@@ -2038,6 +2105,8 @@ impl MonitorView {
         cx: &mut Context<Self>,
         apply: fn(&mut monitor_core::AppSettings, bool),
     ) -> impl IntoElement {
+        let active_bg = settings_segmented_active_bg(p);
+        let hover_bg = settings_card_hover(p);
         let mut pills: Vec<AnyElement> = Vec::with_capacity(2);
         for (idx, (val, label)) in [(false, labels.0), (true, labels.1)].into_iter().enumerate() {
             let active = current == val;
@@ -2048,11 +2117,11 @@ impl MonitorView {
                     .py_1()
                     .rounded(px(5.))
                     .bg(if active {
-                        p.surface_elevated
+                        active_bg
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .hover(move |s| s.bg(p.surface_hover))
+                    .hover(move |s| s.bg(hover_bg))
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(if active {
@@ -2075,10 +2144,10 @@ impl MonitorView {
 
         h_flex()
             .p(px(2.))
-            .rounded(px(7.))
-            .bg(p.canvas_bg)
+            .rounded(px(6.))
+            .bg(settings_segmented_bg(p))
             .border_1()
-            .border_color(p.border_subtle)
+            .border_color(settings_card_border(p))
             .gap(px(2.))
             .children(pills)
     }
@@ -2093,6 +2162,8 @@ impl MonitorView {
         cx: &mut Context<Self>,
         apply: fn(&mut monitor_core::AppSettings, u32),
     ) -> impl IntoElement {
+        let active_bg = settings_segmented_active_bg(p);
+        let hover_bg = settings_card_hover(p);
         let mut pills: Vec<AnyElement> = Vec::with_capacity(options.len());
         for &(val, label) in options {
             let active = current == val;
@@ -2103,11 +2174,11 @@ impl MonitorView {
                     .py_1()
                     .rounded(px(5.))
                     .bg(if active {
-                        p.surface_elevated
+                        active_bg
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .hover(move |s| s.bg(p.surface_hover))
+                    .hover(move |s| s.bg(hover_bg))
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(if active {
@@ -2130,10 +2201,10 @@ impl MonitorView {
 
         h_flex()
             .p(px(2.))
-            .rounded(px(7.))
-            .bg(p.canvas_bg)
+            .rounded(px(6.))
+            .bg(settings_segmented_bg(p))
             .border_1()
-            .border_color(p.border_subtle)
+            .border_color(settings_card_border(p))
             .gap(px(2.))
             .children(pills)
     }
@@ -2148,6 +2219,8 @@ impl MonitorView {
         cx: &mut Context<Self>,
         apply: fn(&mut monitor_core::AppSettings, String),
     ) -> impl IntoElement {
+        let active_bg = settings_segmented_active_bg(p);
+        let hover_bg = settings_card_hover(p);
         let mut pills: Vec<AnyElement> = Vec::with_capacity(options.len());
         for (idx, &(key, label)) in options.iter().enumerate() {
             let active = current == key;
@@ -2158,11 +2231,11 @@ impl MonitorView {
                     .py_1()
                     .rounded(px(5.))
                     .bg(if active {
-                        p.surface_elevated
+                        active_bg
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .hover(move |s| s.bg(p.surface_hover))
+                    .hover(move |s| s.bg(hover_bg))
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(if active {
@@ -2185,12 +2258,60 @@ impl MonitorView {
 
         h_flex()
             .p(px(2.))
-            .rounded(px(7.))
-            .bg(p.canvas_bg)
+            .rounded(px(6.))
+            .bg(settings_segmented_bg(p))
             .border_1()
-            .border_color(p.border_subtle)
+            .border_color(settings_card_border(p))
             .gap(px(2.))
             .children(pills)
+    }
+}
+
+fn settings_card_bg(p: UiPalette) -> Hsla {
+    if p.is_dark {
+        hsla(0., 0., 1., 0.038)
+    } else {
+        hsla(0., 0., 1., 0.72)
+    }
+}
+
+fn settings_card_hover(p: UiPalette) -> Hsla {
+    if p.is_dark {
+        hsla(0., 0., 1., 0.058)
+    } else {
+        hsla(0., 0., 1., 0.90)
+    }
+}
+
+fn settings_card_border(p: UiPalette) -> Hsla {
+    if p.is_dark {
+        hsla(0., 0., 1., 0.065)
+    } else {
+        hsla(0., 0., 0., 0.08)
+    }
+}
+
+fn settings_divider_color(p: UiPalette) -> Hsla {
+    if p.is_dark {
+        hsla(0., 0., 1., 0.055)
+    } else {
+        hsla(0., 0., 0., 0.065)
+    }
+}
+
+fn settings_segmented_bg(p: UiPalette) -> Hsla {
+    if p.is_dark {
+        hsla(0., 0., 1., 0.03)
+    } else {
+        hsla(0., 0., 0., 0.04)
+    }
+}
+
+fn settings_segmented_active_bg(p: UiPalette) -> Hsla {
+    if p.is_dark {
+        hsla(0., 0., 1., 0.11)
+    } else {
+        p.surface
     }
 }
 
@@ -2202,17 +2323,19 @@ fn theme_pill(
     cx: &mut Context<MonitorView>,
     target_dark: bool,
 ) -> impl IntoElement {
+    let active_bg = settings_segmented_active_bg(p);
+    let hover_bg = settings_card_hover(p);
     div()
         .id(id)
         .px_2p5()
         .py_1()
         .rounded(px(5.))
         .bg(if active {
-            p.surface_elevated
+            active_bg
         } else {
             gpui_kit::transparent_black()
         })
-        .hover(move |s| s.bg(p.surface_hover))
+        .hover(move |s| s.bg(hover_bg))
         .cursor_pointer()
         .text_xs()
         .font_weight(if active {
@@ -2233,10 +2356,10 @@ fn theme_pill(
 
 fn settings_header(title: &'static str, p: UiPalette) -> impl IntoElement {
     div()
-        .text_base()
-        .font_weight(FontWeight::BOLD)
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(p.text_primary)
-        .pb_1()
+        .pb_2()
         .child(title)
 }
 
@@ -2245,16 +2368,20 @@ fn pill_tag(label: &'static str, p: UiPalette) -> impl IntoElement {
         .px_2p5()
         .py_1()
         .rounded(px(6.))
-        .bg(p.surface_elevated)
+        .bg(settings_segmented_bg(p))
         .border_1()
-        .border_color(p.border_subtle)
+        .border_color(settings_card_border(p))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(p.text_secondary)
         .child(label)
 }
 
-fn status_badge_pill(label: &'static str, ok: bool, p: UiPalette) -> impl IntoElement {
+fn status_badge_pill(
+    label: impl Into<SharedString>,
+    ok: bool,
+    p: UiPalette,
+) -> impl IntoElement {
     let tone = if ok { p.success } else { p.text_muted };
     h_flex()
         .px_2p5()
@@ -2263,13 +2390,13 @@ fn status_badge_pill(label: &'static str, ok: bool, p: UiPalette) -> impl IntoEl
         .bg(if ok {
             tone.alpha(0.14)
         } else {
-            p.surface_elevated
+            settings_segmented_bg(p)
         })
         .border_1()
         .border_color(if ok {
             tone.alpha(0.4)
         } else {
-            p.border_subtle
+            settings_card_border(p)
         })
         .items_center()
         .gap_1p5()
@@ -2279,20 +2406,18 @@ fn status_badge_pill(label: &'static str, ok: bool, p: UiPalette) -> impl IntoEl
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if ok { p.text_primary } else { p.text_secondary })
-                .child(label),
+                .child(label.into()),
         )
 }
 
 fn card_icon_box(icon: IconName, p: UiPalette) -> impl IntoElement {
     div()
-        .size(px(30.))
+        .w(px(22.))
         .flex_shrink_0()
-        .rounded(px(8.))
-        .bg(p.surface_elevated)
         .flex()
         .items_center()
         .justify_center()
-        .child(Icon::new(icon).size(px(15.)).text_color(p.text_secondary))
+        .child(Icon::new(icon).size(px(16.)).text_color(p.text_secondary))
 }
 
 fn card_title_desc(title: &'static str, description: &'static str, p: UiPalette) -> impl IntoElement {
@@ -2317,14 +2442,16 @@ fn settings_card(
     p: UiPalette,
     control: impl IntoElement,
 ) -> impl IntoElement {
+    let hover_bg = settings_card_hover(p);
     h_flex()
         .w_full()
-        .p_3p5()
-        .rounded(px(10.))
-        .bg(p.surface)
+        .px_4()
+        .py_3p5()
+        .rounded(px(8.))
+        .bg(settings_card_bg(p))
+        .hover(move |s| s.bg(hover_bg))
         .border_1()
-        .border_color(p.border_subtle)
-        .shadow(card_shadow(p.is_dark))
+        .border_color(settings_card_border(p))
         .items_center()
         .justify_between()
         .gap_4()
@@ -2333,9 +2460,55 @@ fn settings_card(
                 .flex_1()
                 .min_w_0()
                 .items_center()
-                .gap_3()
+                .gap_4()
                 .child(card_icon_box(icon, p))
                 .child(card_title_desc(title, description, p)),
         )
         .child(div().flex_shrink_0().child(control))
+}
+
+fn settings_expander_card(
+    icon: IconName,
+    title: &'static str,
+    description: &'static str,
+    top_right: impl IntoElement,
+    footer: impl IntoElement,
+    p: UiPalette,
+) -> impl IntoElement {
+    v_flex()
+        .w_full()
+        .rounded(px(8.))
+        .bg(settings_card_bg(p))
+        .border_1()
+        .border_color(settings_card_border(p))
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .px_4()
+                .py_3p5()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_4()
+                        .child(card_icon_box(icon, p))
+                        .child(card_title_desc(title, description, p)),
+                )
+                .child(div().flex_shrink_0().child(top_right)),
+        )
+        .child(
+            div()
+                .w_full()
+                .border_t_1()
+                .border_color(settings_divider_color(p))
+                .pl(px(54.))
+                .pr_4()
+                .py_3()
+                .child(footer),
+        )
 }

@@ -7,7 +7,8 @@ use sysinfo::{
 
 use crate::{
     CpuCoreUsage, DiskStats, HistoryBuffer, HistoryPeakPoint, HistoryProcessSnapshot, MemoryStats,
-    NetworkStats, ProcessEntry, SystemSnapshot, list_gpus, read_perf_counters,
+    NetworkStats, ProcessEntry, SystemSnapshot, list_gpus, read_hardware_info, read_perf_counters,
+    read_sensors,
 };
 
 pub struct SystemMonitor {
@@ -155,7 +156,8 @@ impl SystemMonitor {
             .collect();
         networks.sort_by(|a, b| a.interface_name.cmp(&b.interface_name));
 
-        let mut total_disk_io_bytes: u64 = 0;
+        let mut total_disk_read_bytes: u64 = 0;
+        let mut total_disk_write_bytes: u64 = 0;
         let mut top_cpu_name = String::from("—");
         let mut top_cpu_val = -1.0_f32;
         let mut top_mem_name = String::from("—");
@@ -167,9 +169,9 @@ impl SystemMonitor {
             .iter()
             .map(|(pid, process)| {
                 let disk_usage = process.disk_usage();
-                total_disk_io_bytes = total_disk_io_bytes
-                    .saturating_add(disk_usage.read_bytes)
-                    .saturating_add(disk_usage.written_bytes);
+                total_disk_read_bytes = total_disk_read_bytes.saturating_add(disk_usage.read_bytes);
+                total_disk_write_bytes =
+                    total_disk_write_bytes.saturating_add(disk_usage.written_bytes);
                 // sysinfo reports unnormalized per-core %; normalize to total system capacity.
                 let cpu_percent =
                     (process.cpu_usage() / logical_cores as f32).clamp(0.0, 100.0);
@@ -202,9 +204,14 @@ impl SystemMonitor {
             })
             .collect();
 
-        let total_disk_io_bytes_per_sec = total_disk_io_bytes as f64 / elapsed_secs;
+        let total_disk_read_bytes_per_sec = total_disk_read_bytes as f64 / elapsed_secs;
+        let total_disk_write_bytes_per_sec = total_disk_write_bytes as f64 / elapsed_secs;
+        let total_disk_io_bytes_per_sec =
+            total_disk_read_bytes_per_sec + total_disk_write_bytes_per_sec;
         let gpus = list_gpus();
         let perf = read_perf_counters();
+        let sensors = read_sensors();
+        let hardware = read_hardware_info();
         let primary_vram_pct = gpus
             .first()
             .map(|g| g.vram_usage_percent())
@@ -219,6 +226,18 @@ impl SystemMonitor {
             total_tx_bytes_per_sec,
         );
         self.history.push_gpu_vram(primary_vram_pct);
+        let live_mhz = sensors
+            .cpu_live_freq_mhz
+            .unwrap_or(cpu_frequency_mhz as u32);
+        self.history
+            .push_cpu_details(sensors.cpu_kernel_percent, live_mhz as f32 / 1000.0);
+        self.history.push_telemetry_extras(
+            total_disk_read_bytes_per_sec,
+            total_disk_write_bytes_per_sec,
+            sensors.cpu_temp_c,
+            sensors.gpu_util_percent.map(|v| v as f32),
+            sensors.gpu_temp_c,
+        );
         self.history.push_cores(&cores);
         self.history.push_peak(HistoryPeakPoint {
             cpu_percent: cpu_total_percent,
@@ -271,8 +290,12 @@ impl SystemMonitor {
             total_rx_bytes_per_sec,
             total_tx_bytes_per_sec,
             total_disk_io_bytes_per_sec,
+            total_disk_read_bytes_per_sec,
+            total_disk_write_bytes_per_sec,
             processes,
             perf,
+            sensors,
+            hardware,
             uptime_secs: System::uptime(),
             history: self.history.clone(),
         }

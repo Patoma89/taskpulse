@@ -596,7 +596,7 @@ pub fn set_taskmgr_replaced(enabled: bool) -> Result<()> {
         let mut hkey = windows::Win32::System::Registry::HKEY::default();
 
         unsafe {
-            let op_res = if enabled {
+            if enabled {
                 let open_res = RegCreateKeyExW(
                     HKEY_LOCAL_MACHINE,
                     PCWSTR(subkey.as_ptr()),
@@ -650,8 +650,7 @@ pub fn set_taskmgr_replaced(enabled: bool) -> Result<()> {
                 } else {
                     Ok(())
                 }
-            };
-            op_res
+            }
         }
     }
 
