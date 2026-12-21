@@ -148,17 +148,56 @@ impl MonitorView {
                     .w_full()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        uniform_list(
-                            "services-list",
-                            count,
-                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                let p = this.palette();
-                                let row_h = if this.settings.compact_density {
-                                    px(26.)
-                                } else {
-                                    px(30.)
-                                };
+                    .when(count == 0, |wrap| {
+                        let has_filter = !self.global_query.trim().is_empty();
+                        let cta = if has_filter {
+                            Some(
+                                Button::new("btn-clear-svc-filters")
+                                    .small()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .icon(Icon::new(IconName::X))
+                                    .label("Limpiar búsqueda")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.global_query.clear();
+                                        this.global_search_input
+                                            .update(cx, |st, cx| st.set_value("", window, cx));
+                                        this.rebuild_all_filters();
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                            )
+                        } else {
+                            None
+                        };
+                        wrap.child(crate::palette::render_empty_state(
+                            IconName::Settings,
+                            if has_filter {
+                                "Sin servicios coincidentes"
+                            } else {
+                                "Sin servicios disponibles"
+                            },
+                            if has_filter {
+                                "Prueba con otro término de búsqueda o limpia el filtro global."
+                            } else {
+                                "No se pudieron enumerar servicios del administrador SCM de Windows."
+                            },
+                            p,
+                            cta,
+                        ))
+                    })
+                    .when(count > 0, |wrap| {
+                        wrap.child(
+                            uniform_list(
+                                "services-list",
+                                count,
+                                cx.processor(|this, range: Range<usize>, _window, cx| {
+                                    let p = this.palette();
+                                    let row_h = if this.settings.compact_density {
+                                        px(26.)
+                                    } else {
+                                        px(30.)
+                                    };
 
                                 range
                                     .map(|idx| {
@@ -354,7 +393,8 @@ impl MonitorView {
                         .track_scroll(&self.service_list_scroll)
                         .size_full(),
                     )
-                    .child(Scrollbar::vertical(&self.service_list_scroll)),
+                    .child(Scrollbar::vertical(&self.service_list_scroll))
+                    }),
             )
     }
 

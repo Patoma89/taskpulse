@@ -82,16 +82,8 @@ impl Render for TrayHoverView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let st = self.shared.lock().map(|g| g.clone()).unwrap_or_default();
         let p = st.palette;
-        let card_bg = if p.is_dark {
-            rgb(0x1f2228)
-        } else {
-            rgb(0xf8fafc)
-        };
-        let track_bg = if p.is_dark {
-            hsla(0., 0., 1., 0.09)
-        } else {
-            hsla(0., 0., 0., 0.10)
-        };
+        let card_bg = p.popup_bg;
+        let track_bg = p.track_bg;
 
         v_flex()
             .size_full()
@@ -204,16 +196,8 @@ impl Render for TrayQuickPanelView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let st = self.shared.lock().map(|g| g.clone()).unwrap_or_default();
         let p = st.palette;
-        let card_bg = if p.is_dark {
-            rgb(0x1e2026)
-        } else {
-            rgb(0xf8fafc)
-        };
-        let tile_bg = if p.is_dark {
-            hsla(0., 0., 1., 0.045)
-        } else {
-            p.surface
-        };
+        let card_bg = p.popup_bg;
+        let tile_bg = if p.is_dark { p.card_bg } else { p.surface };
 
         let mut proc_rows: Vec<AnyElement> = Vec::with_capacity(3);
         for (idx, (name, cpu)) in st.top_processes.iter().take(3).enumerate() {
@@ -307,7 +291,7 @@ impl Render for TrayQuickPanelView {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(p.text_muted)
-                                            .child("v0.2.0"),
+                                            .child("v0.2.1"),
                                     ),
                             ),
                     )
@@ -391,6 +375,7 @@ impl Render for TrayQuickPanelView {
                         Button::new("tray-open-btn")
                             .small()
                             .primary()
+                            .cursor_pointer()
                             .icon(Icon::new(IconName::PanelTop))
                             .label("Abrir TaskPulse")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -409,6 +394,7 @@ impl Render for TrayQuickPanelView {
                                 Button::new("tray-pause-btn")
                                     .small()
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(Icon::new(if st.paused {
                                         IconName::Play
                                     } else {
@@ -424,6 +410,7 @@ impl Render for TrayQuickPanelView {
                                 Button::new("tray-settings-btn")
                                     .small()
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(Icon::new(IconName::Settings))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         show_main_window();
@@ -437,6 +424,7 @@ impl Render for TrayQuickPanelView {
                                 Button::new("tray-exit-btn")
                                     .small()
                                     .ghost()
+                                    .cursor_pointer()
                                     .icon(Icon::new(IconName::LogOut))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         window.remove_window();

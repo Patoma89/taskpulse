@@ -12,7 +12,7 @@ use monitor_core::format::{
 };
 use monitor_core::{ProcessEntry, ProcessPriority, SortColumn, SortOrder};
 
-use crate::charts::{mini_sparkline, normalize_rates, smooth_area_chart};
+use crate::charts::{mini_sparkline, normalize_rates_with_ceiling, smooth_area_chart};
 use crate::icon_cache::render_process_icon;
 use crate::palette::{UiPalette, card_shadow, tabular_nums, warm_cell_bg};
 use crate::{MonitorView, PerfSection, ProcessContextMenu, ProcessRow};
@@ -65,7 +65,8 @@ impl MonitorView {
             .into_iter()
             .rev()
             .collect();
-        let (disk_series, disk_peak) = normalize_rates(&disk_rates, 64.0 * 1024.0);
+        let disk_peak = self.smooth_disk_io_peak;
+        let disk_series = normalize_rates_with_ceiling(&disk_rates, disk_peak);
         let net_rates: Vec<f64> = snap
             .history
             .net_rx_bytes_per_sec
@@ -78,7 +79,8 @@ impl MonitorView {
             .into_iter()
             .rev()
             .collect();
-        let (net_series, net_peak) = normalize_rates(&net_rates, 32.0 * 1024.0);
+        let net_peak = self.smooth_net_peak;
+        let net_series = normalize_rates_with_ceiling(&net_rates, net_peak);
         let gpu_series: Vec<f32> = snap
             .history
             .gpu_vram_percent
@@ -342,35 +344,82 @@ impl MonitorView {
                                     .w_full()
                                     .flex_1()
                                     .min_h_0()
-                                    .child(
-                                        uniform_list(
-                                            "processes-list",
-                                            row_count,
-                                            cx.processor(
-                                                |this, range: Range<usize>, _window, cx| {
-                                                    let p = this.palette();
-                                                    let total_mem =
-                                                        this.snapshot.memory.total_bytes.max(1)
+                                    .when(row_count == 0, |wrap| {
+                                        let has_filter =
+                                            !self.global_query.trim().is_empty() || self.active_only;
+                                        let cta = if has_filter {
+                                            Some(
+                                                Button::new("btn-clear-proc-filters")
+                                                    .small()
+                                                    .ghost()
+                                                    .cursor_pointer()
+                                                    .icon(Icon::new(IconName::X))
+                                                    .label("Limpiar filtros")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.active_only = false;
+                                                        this.global_query.clear();
+                                                        this.global_search_input.update(
+                                                            cx,
+                                                            |st, cx| st.set_value("", window, cx),
+                                                        );
+                                                        this.rebuild_all_filters();
+                                                        cx.notify();
+                                                    }))
+                                                    .into_any_element(),
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        wrap.child(crate::palette::render_empty_state(
+                                            IconName::Search,
+                                            if has_filter {
+                                                "Sin procesos coincidentes"
+                                            } else {
+                                                "No hay procesos disponibles"
+                                            },
+                                            if has_filter {
+                                                "Ajusta el texto de búsqueda o desactiva \"Solo activos\" para volver a ver la lista."
+                                            } else {
+                                                "Espera un ciclo de muestreo para recibir la telemetría del sistema."
+                                            },
+                                            p,
+                                            cta,
+                                        ))
+                                    })
+                                    .when(row_count > 0, |wrap| {
+                                        wrap.child(
+                                            uniform_list(
+                                                "processes-list",
+                                                row_count,
+                                                cx.processor(
+                                                    |this, range: Range<usize>, _window, cx| {
+                                                        let p = this.palette();
+                                                        let total_mem = this
+                                                            .snapshot
+                                                            .memory
+                                                            .total_bytes
+                                                            .max(1)
                                                             as f32;
 
-                                                    range
-                                                        .map(|idx| {
-                                                            this.render_process_row(
-                                                                idx,
-                                                                &this.display_rows[idx],
-                                                                total_mem,
-                                                                p,
-                                                                cx,
-                                                            )
-                                                        })
-                                                        .collect()
-                                                },
-                                            ),
+                                                        range
+                                                            .map(|idx| {
+                                                                this.render_process_row(
+                                                                    idx,
+                                                                    &this.display_rows[idx],
+                                                                    total_mem,
+                                                                    p,
+                                                                    cx,
+                                                                )
+                                                            })
+                                                            .collect()
+                                                    },
+                                                ),
+                                            )
+                                            .track_scroll(&self.process_list_scroll)
+                                            .size_full(),
                                         )
-                                        .track_scroll(&self.process_list_scroll)
-                                        .size_full(),
-                                    )
-                                    .child(Scrollbar::vertical(&self.process_list_scroll)),
+                                        .child(Scrollbar::vertical(&self.process_list_scroll))
+                                    }),
                             ),
                     )
                     .when(show_right_panel, |split| {
@@ -1421,7 +1470,7 @@ impl MonitorView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(gpui_kit::white())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.terminate_selected(cx);
+                                this.request_terminate_selected(cx);
                             }))
                             .child("Finalizar tarea"),
                     )
@@ -1444,7 +1493,7 @@ impl MonitorView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_primary)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.kill_process_tree(pid, cx);
+                                this.request_kill_process_tree(pid, cx);
                             }))
                             .child("Finalizar árbol"),
                     ),
@@ -1595,10 +1644,13 @@ impl MonitorView {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if is_group {
-                                this.kill_group_processes(pids_kill.clone(), name_kill.clone(), cx);
+                                this.request_kill_group_processes(
+                                    pids_kill.clone(),
+                                    name_kill.clone(),
+                                    cx,
+                                );
                             } else {
-                                this.context_menu = None;
-                                this.terminate_pid(pid, cx);
+                                this.request_terminate_pid(pid, false, cx);
                             }
                         }))
                     })
@@ -1615,7 +1667,7 @@ impl MonitorView {
                                 p,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.kill_process_tree(pid, cx);
+                                this.request_kill_process_tree(pid, cx);
                             })),
                         )
                     })

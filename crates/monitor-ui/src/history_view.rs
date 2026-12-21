@@ -1,7 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -80,6 +81,50 @@ impl MonitorView {
             .size_full()
             .p_4()
             .gap_3()
+            .when(!self.settings.record_history_enabled, |col| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px_3p5()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(p.warning.alpha(0.10))
+                        .border_1()
+                        .border_color(p.warning.alpha(0.32))
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::Pause)
+                                        .size(px(14.))
+                                        .text_color(p.warning),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_primary)
+                                        .child("Grabación de historial pausada — el monitoreo en vivo sigue activo."),
+                                ),
+                        )
+                        .child(
+                            Button::new("btn-resume-history-rec")
+                                .xsmall()
+                                .ghost()
+                                .cursor_pointer()
+                                .icon(Icon::new(IconName::Play))
+                                .label("Reanudar grabación")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.update_setting(cx, |st| {
+                                        st.record_history_enabled = true;
+                                    });
+                                })),
+                        ),
+                )
+            })
             .child(self.render_history_metric_bar(p, cx))
             .child(
                 v_flex()

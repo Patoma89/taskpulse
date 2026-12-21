@@ -6,7 +6,9 @@ use gpui_kit::*;
 
 use monitor_core::format::{format_bytes, format_percent, format_rate, format_uptime};
 
-use crate::charts::{normalize_rates, smooth_area_chart, smooth_dual_area_chart};
+use crate::charts::{
+    normalize_rates_with_ceiling, smooth_area_chart, smooth_dual_area_chart,
+};
 use crate::palette::{UiPalette, tabular_nums};
 use crate::{MonitorView, PerfSection};
 
@@ -68,38 +70,19 @@ impl MonitorView {
         let disk_rates = tail_60_f64(&snap.history.disk_io_bytes_per_sec);
         let disk_read_rates = tail_60_f64(&snap.history.disk_read_bytes_per_sec);
         let disk_write_rates = tail_60_f64(&snap.history.disk_write_bytes_per_sec);
-        let (disk_series, disk_peak) = normalize_rates(&disk_rates, 64.0 * 1024.0);
-        let disk_rw_peak = disk_read_rates
-            .iter()
-            .chain(disk_write_rates.iter())
-            .copied()
-            .fold(64.0 * 1024.0_f64, f64::max);
-        let disk_read_norm: Vec<f32> = disk_read_rates
-            .iter()
-            .map(|v| ((*v / disk_rw_peak) * 100.0).clamp(0.0, 100.0) as f32)
-            .collect();
-        let disk_write_norm: Vec<f32> = disk_write_rates
-            .iter()
-            .map(|v| ((*v / disk_rw_peak) * 100.0).clamp(0.0, 100.0) as f32)
-            .collect();
+        let disk_peak = self.smooth_disk_io_peak;
+        let disk_series = normalize_rates_with_ceiling(&disk_rates, disk_peak);
+        let disk_rw_peak = self.smooth_disk_rw_peak;
+        let disk_read_norm = normalize_rates_with_ceiling(&disk_read_rates, disk_rw_peak);
+        let disk_write_norm = normalize_rates_with_ceiling(&disk_write_rates, disk_rw_peak);
 
         let rx_tail = tail_60_f64(&snap.history.net_rx_bytes_per_sec);
         let tx_tail = tail_60_f64(&snap.history.net_tx_bytes_per_sec);
         let net_rates: Vec<f64> = rx_tail.iter().zip(tx_tail.iter()).map(|(r, t)| r + t).collect();
-        let (net_series, _) = normalize_rates(&net_rates, 32.0 * 1024.0);
-        let net_dual_peak = rx_tail
-            .iter()
-            .chain(tx_tail.iter())
-            .copied()
-            .fold(100.0 * 1024.0 / 8.0, f64::max);
-        let net_rx_norm: Vec<f32> = rx_tail
-            .iter()
-            .map(|v| ((*v / net_dual_peak) * 100.0).clamp(0.0, 100.0) as f32)
-            .collect();
-        let net_tx_norm: Vec<f32> = tx_tail
-            .iter()
-            .map(|v| ((*v / net_dual_peak) * 100.0).clamp(0.0, 100.0) as f32)
-            .collect();
+        let net_series = normalize_rates_with_ceiling(&net_rates, self.smooth_net_peak);
+        let net_dual_peak = self.smooth_net_dual_peak;
+        let net_rx_norm = normalize_rates_with_ceiling(&rx_tail, net_dual_peak);
+        let net_tx_norm = normalize_rates_with_ceiling(&tx_tail, net_dual_peak);
 
         let gpu_vram_series = tail_60_f32(&snap.history.gpu_vram_percent);
         let gpu_util_series = {

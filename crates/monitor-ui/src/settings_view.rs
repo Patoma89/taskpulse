@@ -1807,7 +1807,7 @@ impl MonitorView {
             .child(settings_card(
                 IconName::Download,
                 "TaskPulse está actualizado",
-                "Versión actual 0.2.0 · Estable · Suite Pulse (github.com/Patoma89/taskpulse)",
+                "Versión actual 0.2.1 · Estable · Suite Pulse (github.com/Patoma89/taskpulse)",
                 p,
                 Button::new("upd-check")
                     .small()
@@ -2268,27 +2268,19 @@ impl MonitorView {
 }
 
 fn settings_card_bg(p: UiPalette) -> Hsla {
-    if p.is_dark {
-        hsla(0., 0., 1., 0.038)
-    } else {
-        hsla(0., 0., 1., 0.72)
-    }
+    p.card_bg
 }
 
 fn settings_card_hover(p: UiPalette) -> Hsla {
     if p.is_dark {
         hsla(0., 0., 1., 0.058)
     } else {
-        hsla(0., 0., 1., 0.90)
+        hsla(0., 0., 1., 0.94)
     }
 }
 
 fn settings_card_border(p: UiPalette) -> Hsla {
-    if p.is_dark {
-        hsla(0., 0., 1., 0.065)
-    } else {
-        hsla(0., 0., 0., 0.08)
-    }
+    p.card_border
 }
 
 fn settings_divider_color(p: UiPalette) -> Hsla {

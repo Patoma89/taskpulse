@@ -16,6 +16,7 @@ pub struct SystemMonitor {
     disks: Disks,
     networks: Networks,
     history: HistoryBuffer,
+    record_history: bool,
     last_sample: Instant,
     initialized: bool,
 }
@@ -51,6 +52,7 @@ impl SystemMonitor {
             disks,
             networks,
             history: HistoryBuffer::new(history_capacity),
+            record_history: true,
             last_sample: Instant::now(),
             initialized: false,
         }
@@ -58,6 +60,14 @@ impl SystemMonitor {
 
     pub fn clear_history(&mut self) {
         self.history.clear();
+    }
+
+    pub fn set_record_history(&mut self, enabled: bool) {
+        self.record_history = enabled;
+    }
+
+    pub fn set_history_capacity(&mut self, capacity: usize) {
+        self.history.set_capacity(capacity);
     }
 
     /// Samples system CPU, memory, disks, network, and processes into a snapshot.
@@ -218,61 +228,63 @@ impl SystemMonitor {
             .unwrap_or(0.0);
         let mem_pct = memory.usage_percent();
 
-        self.history.push(
-            cpu_total_percent,
-            mem_pct,
-            total_disk_io_bytes_per_sec,
-            total_rx_bytes_per_sec,
-            total_tx_bytes_per_sec,
-        );
-        self.history.push_gpu_vram(primary_vram_pct);
-        let live_mhz = sensors
-            .cpu_live_freq_mhz
-            .unwrap_or(cpu_frequency_mhz as u32);
-        self.history
-            .push_cpu_details(sensors.cpu_kernel_percent, live_mhz as f32 / 1000.0);
-        self.history.push_telemetry_extras(
-            total_disk_read_bytes_per_sec,
-            total_disk_write_bytes_per_sec,
-            sensors.cpu_temp_c,
-            sensors.gpu_util_percent.map(|v| v as f32),
-            sensors.gpu_temp_c,
-        );
-        self.history.push_cores(&cores);
-        self.history.push_peak(HistoryPeakPoint {
-            cpu_percent: cpu_total_percent,
-            memory_percent: mem_pct,
-            top_process_name: top_cpu_name,
-            top_process_cpu: top_cpu_val.max(0.0),
-            top_mem_name,
-            top_mem_bytes,
-        });
+        if self.record_history {
+            self.history.push(
+                cpu_total_percent,
+                mem_pct,
+                total_disk_io_bytes_per_sec,
+                total_rx_bytes_per_sec,
+                total_tx_bytes_per_sec,
+            );
+            self.history.push_gpu_vram(primary_vram_pct);
+            let live_mhz = sensors
+                .cpu_live_freq_mhz
+                .unwrap_or(cpu_frequency_mhz as u32);
+            self.history
+                .push_cpu_details(sensors.cpu_kernel_percent, live_mhz as f32 / 1000.0);
+            self.history.push_telemetry_extras(
+                total_disk_read_bytes_per_sec,
+                total_disk_write_bytes_per_sec,
+                sensors.cpu_temp_c,
+                sensors.gpu_util_percent.map(|v| v as f32),
+                sensors.gpu_temp_c,
+            );
+            self.history.push_cores(&cores);
+            self.history.push_peak(HistoryPeakPoint {
+                cpu_percent: cpu_total_percent,
+                memory_percent: mem_pct,
+                top_process_name: top_cpu_name,
+                top_process_cpu: top_cpu_val.max(0.0),
+                top_mem_name,
+                top_mem_bytes,
+            });
 
-        let mut ranked: Vec<&ProcessEntry> = processes
-            .iter()
-            .filter(|p| !p.name.eq_ignore_ascii_case("System Idle Process"))
-            .collect();
-        ranked.sort_by(|a, b| {
-            b.cpu_percent
-                .total_cmp(&a.cpu_percent)
-                .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
-        });
-        let top_procs: Vec<HistoryProcessSnapshot> = ranked
-            .into_iter()
-            .take(15)
-            .map(|p| HistoryProcessSnapshot {
-                pid: p.pid,
-                name: p.name.clone(),
-                exe_path: p.exe_path.clone(),
-                cpu_percent: p.cpu_percent,
-                memory_bytes: p.memory_bytes,
-                disk_bytes_per_sec: p.total_disk_bytes() as f64 / elapsed_secs,
-                status: p.status.clone(),
-            })
-            .collect();
-        let (hms, date_hm) = local_time_strings();
-        self.history
-            .push_metadata(hms, date_hm, memory.used_bytes, top_procs);
+            let mut ranked: Vec<&ProcessEntry> = processes
+                .iter()
+                .filter(|p| !p.name.eq_ignore_ascii_case("System Idle Process"))
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.cpu_percent
+                    .total_cmp(&a.cpu_percent)
+                    .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
+            });
+            let top_procs: Vec<HistoryProcessSnapshot> = ranked
+                .into_iter()
+                .take(15)
+                .map(|p| HistoryProcessSnapshot {
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    exe_path: p.exe_path.clone(),
+                    cpu_percent: p.cpu_percent,
+                    memory_bytes: p.memory_bytes,
+                    disk_bytes_per_sec: p.total_disk_bytes() as f64 / elapsed_secs,
+                    status: p.status.clone(),
+                })
+                .collect();
+            let (hms, date_hm) = local_time_strings();
+            self.history
+                .push_metadata(hms, date_hm, memory.used_bytes, top_procs);
+        }
 
         SystemSnapshot {
             host_name: System::host_name().unwrap_or_else(|| "Windows".to_string()),

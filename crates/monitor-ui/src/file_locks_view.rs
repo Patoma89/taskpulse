@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::MonitorView;
-use crate::palette::{UiPalette, card_shadow};
+use crate::palette::{UiPalette, card_shadow, tabular_nums};
 
 impl MonitorView {
     pub(crate) fn render_file_locks(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -64,6 +64,7 @@ impl MonitorView {
                     .child(
                         Button::new("btn-scan-locks")
                             .primary()
+                            .cursor_pointer()
                             .icon(Icon::new(IconName::FileSearch))
                             .label("Analizar bloqueos")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -168,6 +169,7 @@ impl MonitorView {
                                                 div()
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
+                                                    .font_features(tabular_nums())
                                                     .text_color(p.text_primary)
                                                     .child(format!("{} (PID {})", locker.app_name, pid)),
                                             )
@@ -188,11 +190,11 @@ impl MonitorView {
                                 Button::new(("btn-kill-locker", pid))
                                     .small()
                                     .danger()
+                                    .cursor_pointer()
                                     .icon(Icon::new(IconName::OctagonX))
                                     .label("Finalizar proceso")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.terminate_pid(pid, cx);
-                                        this.scan_file_locks(cx);
+                                        this.request_terminate_pid(pid, true, cx);
                                     })),
                             )
                     })),

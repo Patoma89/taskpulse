@@ -24,7 +24,7 @@ use gpui_kit::component::{Icon, Sizable as _, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use monitor_core::format::{format_bytes, format_uptime};
+use monitor_core::format::{format_bytes, format_uptime, set_decimal_byte_units};
 use monitor_core::{
     AppSettings, ConnectionEntry, FileLocker, NvmeSmartInfo, PawnIoState, ProcessDetails,
     ProcessEntry, ProcessPriority, ProcessRule, ServiceEntry, ServiceStartMode, SortColumn,
@@ -43,7 +43,7 @@ use tray_popup::{TrayHoverView, TrayQuickPanelView, TraySharedState, popup_bound
 
 use icon_cache::ProcessIconCache;
 pub use palette::BackdropMode;
-use palette::{AccentPreset, UiPalette, tabular_nums};
+use palette::{AccentPreset, UiPalette, card_shadow, tabular_nums};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorTab {
@@ -232,6 +232,23 @@ pub(crate) struct ServiceContextMenu {
     pub confirm_delete: bool,
 }
 
+#[derive(Clone)]
+pub(crate) enum PendingKillAction {
+    Single {
+        pid: u32,
+        name: String,
+        rescan_locks: bool,
+    },
+    Tree {
+        pid: u32,
+        name: String,
+    },
+    Group {
+        name: String,
+        pids: Vec<u32>,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MonitorConfig {
     pub initial_file_lock_path: Option<String>,
@@ -273,6 +290,10 @@ pub struct MonitorView {
     show_pc_panel: bool,
     last_sample_at: Instant,
     sample_period_secs: f32,
+    smooth_disk_io_peak: f64,
+    smooth_disk_rw_peak: f64,
+    smooth_net_peak: f64,
+    smooth_net_dual_peak: f64,
     icon_cache: ProcessIconCache,
     app_center_avatar: Option<Arc<RenderImage>>,
 
@@ -292,6 +313,7 @@ pub struct MonitorView {
     selected_proc_cpu_history: VecDeque<f32>,
     selected_proc_details: Option<(u32, ProcessDetails)>,
     context_menu: Option<ProcessContextMenu>,
+    pending_kill: Option<PendingKillAction>,
     starred_processes: HashSet<String>,
     suspended_pids: HashSet<u32>,
     efficiency_pids: HashSet<u32>,
@@ -359,6 +381,7 @@ pub struct MonitorView {
     _subscriptions: Vec<Subscription>,
     _sampler_task: Task<()>,
     _tray_task: Task<()>,
+    _anim_30fps_task: Task<()>,
     _pawnio_task: Option<Task<()>>,
 }
 
@@ -388,11 +411,14 @@ impl MonitorView {
     ) -> Self {
         let settings = load_settings();
         set_pawnio_enabled(settings.kernel_sensors_enabled);
+        set_decimal_byte_units(settings.byte_unit_mode == "decimal");
         let is_dark = settings.dark_mode;
         let backdrop_mode = BackdropMode::from_key(&settings.backdrop);
         let accent = AccentPreset::from_key(&settings.accent);
 
-        let mut monitor = SystemMonitor::new(900);
+        let initial_hist_cap = ((settings.history_retention_mins as usize) * 60).clamp(60, 1800);
+        let mut monitor = SystemMonitor::new(initial_hist_cap);
+        monitor.set_record_history(settings.record_history_enabled);
         let initial_snapshot = monitor.sample();
         let monitor = Arc::new(Mutex::new(monitor));
 
@@ -510,7 +536,7 @@ impl MonitorView {
                 let next_snapshot = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut guard = monitor_bg.lock().expect("monitor mutex poisoned");
+                        let mut guard = monitor_bg.lock().unwrap_or_else(|e| e.into_inner());
                         guard.sample()
                     })
                     .await;
@@ -570,6 +596,35 @@ impl MonitorView {
             }
         });
 
+        let anim_30fps_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                let res = this.update(cx, |view, cx| {
+                    if view.paused
+                        || !view.settings.smooth_60fps
+                        || view.settings.chart_fps_mode != "30"
+                    {
+                        return;
+                    }
+                    let chart_visible = match view.active_tab {
+                        MonitorTab::Performance | MonitorTab::History => true,
+                        MonitorTab::Processes => {
+                            view.settings.show_process_strip || view.selected_pid.is_some()
+                        }
+                        _ => false,
+                    };
+                    if chart_visible {
+                        cx.notify();
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut view = Self {
             monitor,
             snapshot: initial_snapshot,
@@ -584,6 +639,10 @@ impl MonitorView {
             show_pc_panel,
             last_sample_at: Instant::now(),
             sample_period_secs: initial_sample_period_secs,
+            smooth_disk_io_peak: 64.0 * 1024.0,
+            smooth_disk_rw_peak: 64.0 * 1024.0,
+            smooth_net_peak: 32.0 * 1024.0,
+            smooth_net_dual_peak: 100.0 * 1024.0 / 8.0,
             icon_cache,
             app_center_avatar,
             global_search_input,
@@ -599,6 +658,7 @@ impl MonitorView {
             selected_proc_cpu_history: VecDeque::with_capacity(30),
             selected_proc_details: None,
             context_menu: None,
+            pending_kill: None,
             starred_processes: initial_starred,
             suspended_pids: HashSet::new(),
             efficiency_pids: HashSet::new(),
@@ -654,8 +714,10 @@ impl MonitorView {
             _subscriptions: subscriptions,
             _sampler_task: sampler_task,
             _tray_task: tray_task,
+            _anim_30fps_task: anim_30fps_task,
             _pawnio_task: None,
         };
+        view.update_rate_ceilings();
         view.update_process_trends();
         view.rebuild_all_filters();
         view.sync_tray_metrics(cx);
@@ -672,11 +734,16 @@ impl MonitorView {
     }
 
     pub(crate) fn scroll_phase(&self) -> f32 {
-        if self.paused || !self.settings.smooth_60fps {
+        if self.paused || !self.settings.smooth_60fps || self.settings.chart_fps_mode == "off" {
             -1.0
         } else {
             let period = self.sample_period_secs.max(0.25);
-            (self.last_sample_at.elapsed().as_secs_f32() / period).clamp(0.0, 1.0)
+            let raw = (self.last_sample_at.elapsed().as_secs_f32() / period).clamp(0.0, 1.0);
+            if self.settings.chart_fps_mode == "30" {
+                (raw * 30.0).floor() / 30.0
+            } else {
+                raw
+            }
         }
     }
 
@@ -697,12 +764,22 @@ impl MonitorView {
         let _ = save_settings(&self.settings);
     }
 
+    fn apply_runtime_settings(&mut self) {
+        set_decimal_byte_units(self.settings.byte_unit_mode == "decimal");
+        let cap = ((self.settings.history_retention_mins as usize) * 60).clamp(60, 1800);
+        let rec = self.settings.record_history_enabled;
+        let mut guard = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_record_history(rec);
+        guard.set_history_capacity(cap);
+    }
+
     pub(crate) fn update_setting(
         &mut self,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut AppSettings),
     ) {
         f(&mut self.settings);
+        self.apply_runtime_settings();
         self.persist_settings();
         self.sync_tray_metrics(cx);
         cx.notify();
@@ -764,12 +841,69 @@ impl MonitorView {
         }
     }
 
+    fn update_rate_ceilings(&mut self) {
+        let hist = &self.snapshot.history;
+        let disk_io_raw = hist
+            .disk_io_bytes_per_sec
+            .iter()
+            .rev()
+            .take(60)
+            .copied()
+            .fold(0.0_f64, f64::max);
+        let disk_rw_raw = hist
+            .disk_read_bytes_per_sec
+            .iter()
+            .rev()
+            .take(60)
+            .chain(hist.disk_write_bytes_per_sec.iter().rev().take(60))
+            .copied()
+            .fold(0.0_f64, f64::max);
+        let net_io_raw = hist
+            .net_rx_bytes_per_sec
+            .iter()
+            .rev()
+            .take(60)
+            .zip(hist.net_tx_bytes_per_sec.iter().rev().take(60))
+            .map(|(r, t)| r + t)
+            .fold(0.0_f64, f64::max);
+        let net_dual_raw = hist
+            .net_rx_bytes_per_sec
+            .iter()
+            .rev()
+            .take(60)
+            .chain(hist.net_tx_bytes_per_sec.iter().rev().take(60))
+            .copied()
+            .fold(0.0_f64, f64::max);
+
+        self.smooth_disk_io_peak = crate::charts::smooth_peak_ceiling(
+            self.smooth_disk_io_peak,
+            disk_io_raw,
+            64.0 * 1024.0,
+        );
+        self.smooth_disk_rw_peak = crate::charts::smooth_peak_ceiling(
+            self.smooth_disk_rw_peak,
+            disk_rw_raw,
+            64.0 * 1024.0,
+        );
+        self.smooth_net_peak = crate::charts::smooth_peak_ceiling(
+            self.smooth_net_peak,
+            net_io_raw,
+            32.0 * 1024.0,
+        );
+        self.smooth_net_dual_peak = crate::charts::smooth_peak_ceiling(
+            self.smooth_net_dual_peak,
+            net_dual_raw,
+            100.0 * 1024.0 / 8.0,
+        );
+    }
+
     fn apply_snapshot(&mut self, snapshot: SystemSnapshot) {
         self.snapshot = snapshot;
         let now = Instant::now();
         let measured = now.duration_since(self.last_sample_at).as_secs_f32().clamp(0.25, 10.0);
         self.sample_period_secs = (self.sample_period_secs * 0.7 + measured * 0.3).clamp(0.25, 10.0);
         self.last_sample_at = now;
+        self.update_rate_ceilings();
         self.icon_cache.warm_paths(
             self.snapshot
                 .processes
@@ -1262,6 +1396,104 @@ impl MonitorView {
         }
     }
 
+    fn process_name_for_pid(&self, pid: u32) -> String {
+        self.snapshot
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone())
+            .or_else(|| {
+                self.file_lockers
+                    .iter()
+                    .find(|l| l.pid == pid)
+                    .map(|l| l.app_name.clone())
+            })
+            .unwrap_or_else(|| format!("PID {pid}"))
+    }
+
+    pub(crate) fn request_terminate_pid(
+        &mut self,
+        pid: u32,
+        rescan_locks: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if self.settings.confirm_end_task {
+            let name = self.process_name_for_pid(pid);
+            self.pending_kill = Some(PendingKillAction::Single {
+                pid,
+                name,
+                rescan_locks,
+            });
+            cx.notify();
+        } else {
+            self.terminate_pid(pid, cx);
+            if rescan_locks {
+                self.scan_file_locks(cx);
+            }
+        }
+    }
+
+    pub(crate) fn request_terminate_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(pid) = self.selected_pid {
+            self.request_terminate_pid(pid, false, cx);
+        }
+    }
+
+    pub(crate) fn request_kill_process_tree(&mut self, pid: u32, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if self.settings.confirm_end_task {
+            let name = self.process_name_for_pid(pid);
+            self.pending_kill = Some(PendingKillAction::Tree { pid, name });
+            cx.notify();
+        } else {
+            self.kill_process_tree(pid, cx);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn request_kill_group_processes(
+        &mut self,
+        pids: Vec<u32>,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if self.settings.confirm_end_task {
+            self.pending_kill = Some(PendingKillAction::Group { name, pids });
+            cx.notify();
+        } else {
+            self.kill_group_processes(pids, name, cx);
+        }
+    }
+
+    pub(crate) fn cancel_pending_kill(&mut self, cx: &mut Context<Self>) {
+        self.pending_kill = None;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_pending_kill(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.pending_kill.take() else {
+            return;
+        };
+        match action {
+            PendingKillAction::Single {
+                pid, rescan_locks, ..
+            } => {
+                self.terminate_pid(pid, cx);
+                if rescan_locks {
+                    self.scan_file_locks(cx);
+                }
+            }
+            PendingKillAction::Tree { pid, .. } => {
+                self.kill_process_tree(pid, cx);
+            }
+            PendingKillAction::Group { name, pids } => {
+                self.kill_group_processes(pids, name, cx);
+            }
+        }
+    }
+
     pub(crate) fn kill_process_tree(&mut self, pid: u32, cx: &mut Context<Self>) {
         self.context_menu = None;
         match terminate_process_tree(pid, &self.snapshot.processes) {
@@ -1475,13 +1707,6 @@ impl MonitorView {
             self.action_feedback = Some((false, err.to_string()));
             cx.notify();
         }
-    }
-
-    pub(crate) fn terminate_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(pid) = self.selected_pid else {
-            return;
-        };
-        self.terminate_pid(pid, cx);
     }
 
     pub(crate) fn terminate_pid(&mut self, pid: u32, cx: &mut Context<Self>) {
@@ -1784,7 +2009,7 @@ impl MonitorView {
             let next_snapshot = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut guard = monitor.lock().expect("monitor mutex poisoned");
+                    let mut guard = monitor.lock().unwrap_or_else(|e| e.into_inner());
                     guard.sample()
                 })
                 .await;
@@ -1833,7 +2058,7 @@ impl MonitorView {
                 .spawn(async move {
                     let dl = download_pawnio_modules();
                     let snap = if dl.is_ok() {
-                        let mut guard = monitor.lock().expect("monitor mutex poisoned");
+                        let mut guard = monitor.lock().unwrap_or_else(|e| e.into_inner());
                         Some(guard.sample())
                     } else {
                         None
@@ -1975,6 +2200,7 @@ impl MonitorView {
                 window.set_background_appearance(self.backdrop_mode.to_window_appearance());
                 self.applied_rule_pids.clear();
                 self.enforce_process_rules();
+                self.apply_runtime_settings();
                 self.persist_settings();
                 self.rebuild_filtered_services();
                 self.rebuild_display_rows();
@@ -2007,7 +2233,7 @@ impl MonitorView {
             .map(|g| g.name.as_str())
             .unwrap_or("Sin GPU DXGI");
         let report = format!(
-            "TaskPulse v0.2.0 · Suite Pulse (MIT)\nEquipo: {}\nSistema: {}\nCPU: {} ({} hilos lógicos)\nRAM: {} / {}\nGPU: {}\nPrivilegios: {}\nApariencia: {} · {}",
+            "TaskPulse v0.2.1 · Suite Pulse (MIT)\nEquipo: {}\nSistema: {}\nCPU: {} ({} hilos lógicos)\nRAM: {} / {}\nGPU: {}\nPrivilegios: {}\nApariencia: {} · {}",
             self.snapshot.host_name,
             self.snapshot.os_name,
             self.snapshot.cpu_brand,
@@ -2043,6 +2269,7 @@ impl MonitorView {
         self.grouped_view = self.settings.grouped_processes;
         self.show_pc_panel = self.settings.show_pc_panel;
         self.starred_processes.clear();
+        self.apply_runtime_settings();
         Theme::change(
             if self.is_dark {
                 ThemeMode::Dark
@@ -2122,7 +2349,7 @@ impl MonitorView {
             let snap = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut guard = monitor_bg.lock().expect("monitor mutex poisoned");
+                    let mut guard = monitor_bg.lock().unwrap_or_else(|e| e.into_inner());
                     guard.sample()
                 })
                 .await;
@@ -2231,9 +2458,9 @@ impl MonitorView {
         let mut rows = Vec::with_capacity(self.filtered_processes.len());
         for bucket in buckets {
             if bucket.items.len() == 1 {
-                rows.push(ProcessRow::SingleProcess(
-                    bucket.items.into_iter().next().unwrap(),
-                ));
+                if let Some(single) = bucket.items.into_iter().next() {
+                    rows.push(ProcessRow::SingleProcess(single));
+                }
             } else {
                 let expanded = self.expanded_groups.contains(&bucket.key);
                 let count = bucket.items.len();
@@ -2717,7 +2944,7 @@ impl MonitorView {
                     .items_center()
                     .gap_4()
                     .text_color(p.text_muted)
-                    .child("TaskPulse v0.2.0 · Suite Pulse · MIT")
+                    .child("TaskPulse v0.2.1 · Suite Pulse · MIT")
                     .child(format!("Subprocesos {threads}"))
                     .child(format!("Identificadores {handles}"))
                     .child(format!("En caché {}", format_bytes(perf.system_cache_bytes)))
@@ -2757,16 +2984,149 @@ impl MonitorView {
                     ),
             )
     }
+    fn render_confirm_kill_modal(
+        &self,
+        action: &PendingKillAction,
+        p: UiPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (title, body, confirm_label) = match action {
+            PendingKillAction::Single { pid, name, .. } => (
+                "Finalizar proceso".to_string(),
+                format!(
+                    "¿Deseas finalizar \"{name}\" (PID {pid})? Los cambios no guardados podrían perderse."
+                ),
+                "Finalizar proceso".to_string(),
+            ),
+            PendingKillAction::Tree { pid, name } => (
+                "Finalizar árbol de procesos".to_string(),
+                format!(
+                    "¿Deseas finalizar \"{name}\" (PID {pid}) y todos sus procesos hijos?"
+                ),
+                "Finalizar árbol".to_string(),
+            ),
+            PendingKillAction::Group { name, pids } => (
+                "Finalizar grupo de procesos".to_string(),
+                format!(
+                    "¿Deseas finalizar las {} instancias de \"{name}\"?",
+                    pids.len()
+                ),
+                "Finalizar todo".to_string(),
+            ),
+        };
+
+        div()
+            .id("confirm-kill-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.48))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cancel_pending_kill(cx);
+            }))
+            .child(
+                v_flex()
+                    .id("confirm-kill-dialog")
+                    .w(px(400.))
+                    .p_5()
+                    .gap_4()
+                    .rounded(px(12.))
+                    .bg(p.popup_bg)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow(card_shadow(p.is_dark))
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .size(px(36.))
+                                    .flex_shrink_0()
+                                    .rounded(px(8.))
+                                    .bg(p.danger.alpha(0.14))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .size(px(18.))
+                                            .text_color(p.danger),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_primary)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .child("Confirmación de seguridad activada"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(body),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("btn-cancel-kill")
+                                    .small()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .label("Cancelar")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_pending_kill(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-confirm-kill")
+                                    .small()
+                                    .danger()
+                                    .cursor_pointer()
+                                    .icon(Icon::new(IconName::OctagonX))
+                                    .label(confirm_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_pending_kill(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
 }
 
 impl Render for MonitorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let chart_visible = match self.active_tab {
+            MonitorTab::Performance | MonitorTab::History => true,
+            MonitorTab::Processes => self.settings.show_process_strip || self.selected_pid.is_some(),
+            _ => false,
+        };
         if !self.paused
             && self.settings.smooth_60fps
-            && matches!(
-                self.active_tab,
-                MonitorTab::Processes | MonitorTab::Performance | MonitorTab::History
-            )
+            && self.settings.chart_fps_mode == "60"
+            && chart_visible
         {
             window.request_animation_frame();
         }
@@ -2782,7 +3142,7 @@ impl Render for MonitorView {
             .child(self.render_top_title_bar(window, p, cx))
             .child(self.render_top_nav_bar(p, cx))
             .child(
-                div()
+                v_flex()
                     .flex_1()
                     .w_full()
                     .min_h_0()
@@ -2821,6 +3181,9 @@ impl Render for MonitorView {
             })
             .when_some(self.service_context_menu.as_ref(), |root, menu| {
                 root.child(self.render_service_context_menu_overlay(menu, viewport, p, cx))
+            })
+            .when_some(self.pending_kill.as_ref(), |root, action| {
+                root.child(self.render_confirm_kill_modal(action, p, cx))
             })
     }
 }

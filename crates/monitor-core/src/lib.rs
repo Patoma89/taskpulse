@@ -378,6 +378,32 @@ impl HistoryBuffer {
         push_bounded(&mut self.sample_top_processes, self.capacity, top_procs);
     }
 
+    pub fn set_capacity(&mut self, capacity: usize) {
+        let cap = capacity.max(60);
+        self.capacity = cap;
+        trim_front(&mut self.cpu_percent, cap);
+        trim_front(&mut self.cpu_kernel_percent, cap);
+        trim_front(&mut self.cpu_freq_ghz, cap);
+        trim_front(&mut self.memory_percent, cap);
+        trim_front(&mut self.memory_used_bytes, cap);
+        trim_front(&mut self.disk_io_bytes_per_sec, cap);
+        trim_front(&mut self.disk_read_bytes_per_sec, cap);
+        trim_front(&mut self.disk_write_bytes_per_sec, cap);
+        trim_front(&mut self.net_rx_bytes_per_sec, cap);
+        trim_front(&mut self.net_tx_bytes_per_sec, cap);
+        trim_front(&mut self.cpu_temp_c, cap);
+        trim_front(&mut self.gpu_vram_percent, cap);
+        trim_front(&mut self.gpu_util_percent, cap);
+        trim_front(&mut self.gpu_temp_c, cap);
+        let core_cap = cap.min(30);
+        for q in &mut self.per_core_percent {
+            trim_front(q, core_cap);
+        }
+        trim_front(&mut self.peaks, cap);
+        trim_front(&mut self.timestamps, cap);
+        trim_front(&mut self.sample_top_processes, cap);
+    }
+
     pub fn clear(&mut self) {
         self.cpu_percent.clear();
         self.cpu_kernel_percent.clear();
@@ -408,6 +434,12 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, capacity: usize, value: T) {
         queue.pop_front();
     }
     queue.push_back(value);
+}
+
+fn trim_front<T>(queue: &mut VecDeque<T>, max_len: usize) {
+    while queue.len() > max_len {
+        queue.pop_front();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,6 +542,19 @@ mod tests {
             status: "En ejecución".to_string(),
             run_time_secs: 42,
         }
+    }
+
+    #[test]
+    fn history_buffer_set_capacity_trims_oldest() {
+        let mut buf = HistoryBuffer::new(120);
+        for i in 0..90 {
+            buf.push(i as f32, 50.0, 0.0, 0.0, 0.0);
+        }
+        assert_eq!(buf.cpu_percent.len(), 90);
+        buf.set_capacity(60);
+        assert_eq!(buf.capacity, 60);
+        assert_eq!(buf.cpu_percent.len(), 60);
+        assert_eq!(buf.cpu_percent.front().copied(), Some(30.0));
     }
 
     #[test]

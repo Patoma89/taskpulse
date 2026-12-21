@@ -3,6 +3,31 @@ use gpui_kit::{
     hsla, linear_color_stop, linear_gradient, point, px, size,
 };
 
+const LIVE_WINDOW_SLOTS: usize = 60;
+
+/// Evaluates the exact point where the last cubic-Bezier segment crosses `edge_x = left + w`
+/// when points glide rigidly leftward at constant velocity (`B_x(t) = phase`).
+fn bezier_edge_point(points: &[Point<Pixels>], edge_x: Pixels, phase: f32) -> Option<Point<Pixels>> {
+    let n = points.len();
+    if n < 2 {
+        return points.last().copied();
+    }
+    let p0 = points[n - 2];
+    let p1 = points[n - 1];
+    let target = phase.clamp(0.0, 1.0);
+    let mut t = target;
+    for _ in 0..4 {
+        let bx = 1.5 * t - 1.5 * t * t + t * t * t;
+        let dbx = 1.5 - 3.0 * t + 3.0 * t * t;
+        if dbx.abs() > 1e-4 {
+            t = (t - (bx - target) / dbx).clamp(0.0, 1.0);
+        }
+    }
+    let sy = 3.0 * t * t - 2.0 * t * t * t;
+    let y = p0.y + (p1.y - p0.y) * sy;
+    Some(point(edge_x, y))
+}
+
 /// Renders a GPU-accelerated, 60 FPS continuously scrolling smooth cubic-Bezier area chart
 /// with a glowing halo stroke, vertical gradient fill, breathing live beacon, and optional
 /// interactive hover crosshair driven by the cursor inside the plot bounds.
@@ -67,46 +92,17 @@ pub fn smooth_area_chart(
                     series.insert(0, series[0]);
                 }
 
+                let points = build_smooth_points(
+                    &series,
+                    safe_max,
+                    left,
+                    w,
+                    bottom,
+                    pad_bottom,
+                    plot_h,
+                    scroll_phase,
+                );
                 let count = series.len();
-                let points: Vec<Point<Pixels>> = if count >= 3 && smooth {
-                    // 60 FPS continuous sub-pixel horizontal glide between 1-second samples.
-                    let intervals = (count - 2) as f32;
-                    let step_w = w / intervals;
-                    let ease = 1.0 - (1.0 - phase).powi(3);
-                    let prev_val = series[count - 2];
-                    let curr_val = series[count - 1];
-                    let interpolated_last = prev_val + (curr_val - prev_val) * ease;
-
-                    let mut pts = Vec::with_capacity(count);
-                    for (i, val) in series.iter().enumerate() {
-                        let y_val = if i == count - 1 {
-                            interpolated_last
-                        } else {
-                            *val
-                        };
-                        let x = if i == count - 1 {
-                            left + w
-                        } else {
-                            left + step_w * (i as f32 - phase)
-                        };
-                        let y_ratio = (y_val / safe_max).clamp(0.0, 1.0);
-                        let y = bottom - pad_bottom - plot_h * y_ratio;
-                        pts.push(point(x, y));
-                    }
-                    pts
-                } else {
-                    series
-                        .iter()
-                        .enumerate()
-                        .map(|(i, val)| {
-                            let x_ratio = i as f32 / (count - 1) as f32;
-                            let y_ratio = (*val / safe_max).clamp(0.0, 1.0);
-                            let x = left + w * x_ratio;
-                            let y = bottom - pad_bottom - plot_h * y_ratio;
-                            point(x, y)
-                        })
-                        .collect()
-                };
 
                 let mut glow_stroke = PathBuilder::stroke(px(stroke_width * 3.4));
                 let mut stroke = PathBuilder::stroke(px(stroke_width));
@@ -129,7 +125,9 @@ pub fn smooth_area_chart(
                     area.cubic_bezier_to(p1, ctrl_a, ctrl_b);
                 }
 
-                let last = *points.last().expect("points has >= 2 items");
+                let Some(&last) = points.last() else {
+                    return;
+                };
                 area.line_to(point(last.x, bottom));
                 area.line_to(point(first.x, bottom));
 
@@ -150,14 +148,19 @@ pub fn smooth_area_chart(
                     window.paint_path(stroke_path, color);
                 }
 
-                // Animated breathing live beacon at the leading right point.
+                // Animated breathing live beacon anchored cleanly on the right edge.
+                let beacon_pt = if smooth && count >= 3 {
+                    bezier_edge_point(&points, left + w, phase).unwrap_or(last)
+                } else {
+                    last
+                };
                 let pulse = 0.5 + 0.5 * (phase * std::f32::consts::TAU).sin();
                 let dot_size = if stroke_width >= 1.8 { px(6.) } else { px(4.5) };
                 let halo_scale = 1.65 + pulse * 0.55;
                 let halo_size = dot_size * halo_scale;
                 let halo_half = halo_size * 0.5;
                 let halo_bounds = Bounds::new(
-                    point(last.x - halo_half, last.y - halo_half),
+                    point(beacon_pt.x - halo_half, beacon_pt.y - halo_half),
                     size(halo_size, halo_size),
                 );
                 window.paint_quad(
@@ -165,14 +168,16 @@ pub fn smooth_area_chart(
                 );
 
                 let half = dot_size * 0.5;
-                let dot_bounds =
-                    Bounds::new(point(last.x - half, last.y - half), size(dot_size, dot_size));
+                let dot_bounds = Bounds::new(
+                    point(beacon_pt.x - half, beacon_pt.y - half),
+                    size(dot_size, dot_size),
+                );
                 window.paint_quad(fill(dot_bounds, color).corner_radii(half));
 
                 let core_size = dot_size * 0.42;
                 let core_half = core_size * 0.5;
                 let core_bounds = Bounds::new(
-                    point(last.x - core_half, last.y - core_half),
+                    point(beacon_pt.x - core_half, beacon_pt.y - core_half),
                     size(core_size, core_size),
                 );
                 window.paint_quad(
@@ -243,16 +248,72 @@ pub fn sample_at_ratio(samples: &[f32], ratio: f32) -> (f32, usize) {
 }
 
 /// Scales dynamic throughput series (disk / network B/s) into `0..=100` percentages
+/// using a fixed/damped ceiling so the Y axis never jumps abruptly frame to frame.
+pub fn normalize_rates_with_ceiling(rates: &[f64], ceiling: f64) -> Vec<f32> {
+    let safe = ceiling.max(1.0);
+    rates
+        .iter()
+        .map(|r| ((*r / safe) * 100.0).clamp(0.0, 100.0) as f32)
+        .collect()
+}
+
+/// Rounds a peak throughput rate (`bytes/s` with 15% headroom) up to a clean ladder step
+/// so small fluctuations within the same order of magnitude keep the Y scale steady.
+pub fn nice_rate_ceiling(peak_bytes_per_sec: f64, min_ceiling: f64) -> f64 {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * MIB;
+    const STEPS: [f64; 17] = [
+        64.0 * 1024.0,
+        128.0 * 1024.0,
+        256.0 * 1024.0,
+        512.0 * 1024.0,
+        1.0 * MIB,
+        2.0 * MIB,
+        5.0 * MIB,
+        10.0 * MIB,
+        25.0 * MIB,
+        50.0 * MIB,
+        100.0 * MIB,
+        250.0 * MIB,
+        500.0 * MIB,
+        1.0 * GIB,
+        2.0 * GIB,
+        5.0 * GIB,
+        10.0 * GIB,
+    ];
+    let needed = (peak_bytes_per_sec.max(0.0) * 1.15).max(min_ceiling.max(1.0));
+    for step in STEPS {
+        if step >= needed {
+            return step;
+        }
+    }
+    needed
+}
+
+/// Smoothly adapts a throughput Y-axis ceiling: jumps up immediately to avoid clipping
+/// new spikes, and decays gently downward when old peaks leave the window.
+pub fn smooth_peak_ceiling(current: f64, raw_peak: f64, min_ceiling: f64) -> f64 {
+    let target = nice_rate_ceiling(raw_peak, min_ceiling);
+    if current <= 0.0 || target >= current {
+        target
+    } else {
+        let next = current * 0.85 + target * 0.15;
+        if (next - target).abs() / target.max(1.0) < 0.02 {
+            target
+        } else {
+            next
+        }
+    }
+}
+
+/// Scales dynamic throughput series (disk / network B/s) into `0..=100` percentages
 /// and returns `(normalized_samples, peak_rate_bytes_per_sec)`.
 pub fn normalize_rates(rates: &[f64], min_ceiling: f64) -> (Vec<f32>, f64) {
     let peak = rates
         .iter()
         .copied()
         .fold(min_ceiling.max(1.0), f64::max);
-    let normalized = rates
-        .iter()
-        .map(|r| ((*r / peak) * 100.0).clamp(0.0, 100.0) as f32)
-        .collect();
+    let normalized = normalize_rates_with_ceiling(rates, peak);
     (normalized, peak)
 }
 
@@ -362,7 +423,10 @@ pub fn stepped_history_chart(
 
                 paint_smooth_curve(&pri_pts, baseline, primary_color, 1.8, 0.24, window);
 
-                if smooth && let Some(&last) = pri_pts.last() {
+                if smooth
+                    && let Some(beacon) =
+                        bezier_edge_point(&pri_pts, left + w, phase)
+                {
                     let pulse = 0.5 + 0.5 * (phase * std::f32::consts::TAU).sin();
                     let dot_size = px(6.);
                     let halo_size = dot_size * (1.65 + pulse * 0.55);
@@ -370,7 +434,7 @@ pub fn stepped_history_chart(
                     window.paint_quad(
                         fill(
                             Bounds::new(
-                                point(last.x - halo_half, last.y - halo_half),
+                                point(beacon.x - halo_half, beacon.y - halo_half),
                                 size(halo_size, halo_size),
                             ),
                             primary_color.alpha(0.16 + pulse * 0.12),
@@ -380,7 +444,10 @@ pub fn stepped_history_chart(
                     let half = dot_size * 0.5;
                     window.paint_quad(
                         fill(
-                            Bounds::new(point(last.x - half, last.y - half), size(dot_size, dot_size)),
+                            Bounds::new(
+                                point(beacon.x - half, beacon.y - half),
+                                size(dot_size, dot_size),
+                            ),
                             primary_color,
                         )
                         .corner_radii(half),
@@ -390,7 +457,7 @@ pub fn stepped_history_chart(
                     window.paint_quad(
                         fill(
                             Bounds::new(
-                                point(last.x - core_half, last.y - core_half),
+                                point(beacon.x - core_half, beacon.y - core_half),
                                 size(core, core),
                             ),
                             hsla(0., 0., 1., 0.88),
@@ -453,19 +520,13 @@ fn build_history_points(
 
     let mut pts = Vec::with_capacity(count);
     if smooth && count >= 3 {
-        let ease = 1.0 - (1.0 - phase).powi(3);
-        let prev_val = series[count - 2];
-        let curr_val = series[count - 1];
-        let interpolated_last = prev_val + (curr_val - prev_val) * ease;
-
+        // Rigid constant-velocity glide: every point moves left by exact `step_w` per sample.
+        // The newest segment enters cleanly from `left + w + step_w` clipped by ContentMask,
+        // eliminating right-edge cubic easing bounces.
         for (i, val) in series.iter().enumerate() {
-            let (x, y_val) = if i == count - 1 {
-                (left + w, interpolated_last)
-            } else {
-                let dist_from_prev = (count - 2 - i) as f32;
-                (left + w - step_w * (dist_from_prev + phase), *val)
-            };
-            let yr = (y_val / safe_max).clamp(0.0, 1.0);
+            let dist_from_last = (count - 1 - i) as f32;
+            let x = left + w + step_w * (1.0 - phase - dist_from_last);
+            let yr = (*val / safe_max).clamp(0.0, 1.0);
             pts.push(point(x, bottom - pad_bottom - plot_h * yr));
         }
     } else {
@@ -565,22 +626,14 @@ fn build_smooth_points(
     }
     let count = series.len();
     if count >= 3 && smooth {
-        let intervals = (count - 2) as f32;
-        let step_w = w / intervals;
-        let ease = 1.0 - (1.0 - phase).powi(3);
-        let prev_val = series[count - 2];
-        let curr_val = series[count - 1];
-        let interpolated_last = prev_val + (curr_val - prev_val) * ease;
+        let total_slots = LIVE_WINDOW_SLOTS.max(count);
+        let step_w = w / (total_slots - 1) as f32;
 
         let mut pts = Vec::with_capacity(count);
         for (i, val) in series.iter().enumerate() {
-            let y_val = if i == count - 1 { interpolated_last } else { *val };
-            let x = if i == count - 1 {
-                left + w
-            } else {
-                left + step_w * (i as f32 - phase)
-            };
-            let y_ratio = (y_val / safe_max).clamp(0.0, 1.0);
+            let dist_from_last = (count - 1 - i) as f32;
+            let x = left + w + step_w * (1.0 - phase - dist_from_last);
+            let y_ratio = (*val / safe_max).clamp(0.0, 1.0);
             pts.push(point(x, bottom - pad_bottom - plot_h * y_ratio));
         }
         pts
@@ -626,7 +679,9 @@ fn paint_smooth_curve(
         area.cubic_bezier_to(p1, ctrl_a, ctrl_b);
     }
 
-    let last = *points.last().expect("points has >= 2 items");
+    let Some(&last) = points.last() else {
+        return;
+    };
     area.line_to(point(last.x, bottom));
     area.line_to(point(first.x, bottom));
 

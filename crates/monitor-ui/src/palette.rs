@@ -101,15 +101,15 @@ impl AccentPreset {
     pub fn color(self, is_dark: bool) -> Hsla {
         match (self, is_dark) {
             (Self::Cyan, true) => rgb(0x38bdf8).into(),
-            (Self::Cyan, false) => rgb(0x0284c7).into(),
+            (Self::Cyan, false) => rgb(0x0369a1).into(),
             (Self::Blue, true) => rgb(0x60a5fa).into(),
-            (Self::Blue, false) => rgb(0x2563eb).into(),
+            (Self::Blue, false) => rgb(0x1d4ed8).into(),
             (Self::Violet, true) => rgb(0xa78bfa).into(),
-            (Self::Violet, false) => rgb(0x7c3aed).into(),
+            (Self::Violet, false) => rgb(0x6d28d9).into(),
             (Self::Emerald, true) => rgb(0x34d399).into(),
-            (Self::Emerald, false) => rgb(0x059669).into(),
+            (Self::Emerald, false) => rgb(0x047857).into(),
             (Self::Amber, true) => rgb(0xfbbf24).into(),
-            (Self::Amber, false) => rgb(0xd97706).into(),
+            (Self::Amber, false) => rgb(0xb45309).into(),
         }
     }
 }
@@ -124,6 +124,10 @@ pub struct UiPalette {
     pub surface_elevated: Hsla,
     pub surface_hover: Hsla,
     pub surface_selected: Hsla,
+    pub card_bg: Hsla,
+    pub card_border: Hsla,
+    pub popup_bg: Hsla,
+    pub track_bg: Hsla,
     pub border_subtle: Hsla,
     pub border_strong: Hsla,
     pub text_primary: Hsla,
@@ -163,11 +167,15 @@ impl UiPalette {
                 surface_elevated: hsla(225. / 360., 0.07, 0.185, elevated_alpha),
                 surface_hover: hsla(225. / 360., 0.08, 0.22, 0.72),
                 surface_selected: accent_color.alpha(0.16),
+                card_bg: hsla(0., 0., 1., 0.036),
+                card_border: hsla(0., 0., 1., 0.068),
+                popup_bg: rgb(0x1f2228).into(),
+                track_bg: hsla(0., 0., 1., 0.09),
                 border_subtle: hsla(220. / 360., 0.14, 0.70, 0.055),
                 border_strong: hsla(220. / 360., 0.14, 0.72, 0.11),
                 text_primary: rgb(0xf1f3f5).into(),
-                text_secondary: rgb(0xa6adb8).into(),
-                text_muted: rgb(0x727985).into(),
+                text_secondary: rgb(0xb4bcc8).into(),
+                text_muted: rgb(0x8e96a4).into(),
                 accent: accent_color,
                 heat_cell: hsla(28. / 360., 0.55, 0.45, 1.0),
                 cpu: rgb(0x38bdf8).into(),
@@ -188,20 +196,24 @@ impl UiPalette {
                 surface_elevated: hsla(220. / 360., 0.14, 0.93, if translucent { 0.92 } else { 1.0 }),
                 surface_hover: hsla(220. / 360., 0.16, 0.89, 0.86),
                 surface_selected: accent_color.alpha(0.12),
+                card_bg: hsla(0., 0., 1., 0.88),
+                card_border: hsla(220. / 360., 0.14, 0.10, 0.09),
+                popup_bg: rgb(0xf8fafc).into(),
+                track_bg: hsla(0., 0., 0., 0.10),
                 border_subtle: hsla(220. / 360., 0.14, 0.10, 0.085),
                 border_strong: hsla(220. / 360., 0.14, 0.10, 0.17),
                 text_primary: rgb(0x111827).into(),
                 text_secondary: rgb(0x4b5563).into(),
-                text_muted: rgb(0x6b7280).into(),
+                text_muted: rgb(0x596270).into(),
                 accent: accent_color,
                 heat_cell: hsla(28. / 360., 0.78, 0.50, 1.0),
-                cpu: rgb(0x0284c7).into(),
-                memory: rgb(0x7c3aed).into(),
-                disk: rgb(0xd97706).into(),
-                network: rgb(0x059669).into(),
+                cpu: rgb(0x0369a1).into(),
+                memory: rgb(0x6d28d9).into(),
+                disk: rgb(0xb45309).into(),
+                network: rgb(0x047857).into(),
                 gpu: rgb(0xdb2777).into(),
-                success: rgb(0x059669).into(),
-                warning: rgb(0xd97706).into(),
+                success: rgb(0x047857).into(),
+                warning: rgb(0xb45309).into(),
                 danger: rgb(0xdc2626).into(),
             }
         }
@@ -321,4 +333,52 @@ pub fn render_labeled_toggle_switch(
                 .child(if checked { "Activado" } else { "Desactivado" }),
         )
         .child(render_toggle_switch(id, checked, enabled, p, on_click))
+}
+
+/// Consistent WinUI 3 Fluent empty state with icon badge, heading, concise hint and optional CTA.
+pub fn render_empty_state(
+    icon: gpui_kit::assets::IconName,
+    title: impl Into<gpui_kit::SharedString>,
+    subtitle: impl Into<gpui_kit::SharedString>,
+    p: UiPalette,
+    action: Option<gpui_kit::AnyElement>,
+) -> gpui_kit::AnyElement {
+    use gpui_kit::component::{Icon, v_flex};
+    use gpui_kit::{FontWeight, TextAlign};
+
+    v_flex()
+        .size_full()
+        .p_8()
+        .items_center()
+        .justify_center()
+        .gap_2p5()
+        .child(
+            div()
+                .size(px(40.))
+                .rounded(px(10.))
+                .bg(p.surface_elevated)
+                .border_1()
+                .border_color(p.card_border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(icon).size(px(18.)).text_color(p.text_muted)),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_primary)
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .max_w(px(420.))
+                .text_xs()
+                .text_color(p.text_muted)
+                .text_align(TextAlign::Center)
+                .child(subtitle.into()),
+        )
+        .when_some(action, |el, cta| el.child(div().pt_1().child(cta)))
+        .into_any_element()
 }

@@ -118,7 +118,7 @@ impl MonitorView {
                                                     .bg(p.surface_elevated)
                                                     .text_xs()
                                                     .text_color(p.text_secondary)
-                                                    .child("0.2.0 · Estable · Suite Pulse"),
+                                                    .child("0.2.1 · Estable · Suite Pulse"),
                                             ),
                                     )
                                     .child(

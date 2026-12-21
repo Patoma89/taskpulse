@@ -89,108 +89,153 @@ impl MonitorView {
                     .w_full()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        uniform_list(
-                            "startup-list",
-                            count,
-                            cx.processor(|this, range: Range<usize>, _window, cx| {
-                                let p = this.palette();
+                    .when(count == 0, |wrap| {
+                        let has_filter = !self.global_query.trim().is_empty();
+                        let cta = if has_filter {
+                            Some(
+                                Button::new("btn-clear-st-filters")
+                                    .small()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .icon(Icon::new(IconName::X))
+                                    .label("Limpiar búsqueda")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.global_query.clear();
+                                        this.global_search_input
+                                            .update(cx, |st, cx| st.set_value("", window, cx));
+                                        this.rebuild_all_filters();
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                            )
+                        } else {
+                            None
+                        };
+                        wrap.child(crate::palette::render_empty_state(
+                            IconName::Rocket,
+                            if has_filter {
+                                "Sin elementos de inicio coincidentes"
+                            } else {
+                                "Sin elementos de inicio"
+                            },
+                            if has_filter {
+                                "Prueba con otro término o limpia el filtro global."
+                            } else {
+                                "No se detectaron entradas de arranque automático en el Registro de Windows."
+                            },
+                            p,
+                            cta,
+                        ))
+                    })
+                    .when(count > 0, |wrap| {
+                        wrap.child(
+                            uniform_list(
+                                "startup-list",
+                                count,
+                                cx.processor(|this, range: Range<usize>, _window, cx| {
+                                    let p = this.palette();
+                                    let row_h = if this.settings.compact_density {
+                                        px(28.)
+                                    } else {
+                                        px(34.)
+                                    };
 
-                                range
-                                    .map(|idx| {
-                                        let item = &this.filtered_startup[idx];
-                                        let item_id = item.id.clone();
-                                        let icon =
-                                            this.icon_cache.get(item.exe_path.as_deref());
+                                    range
+                                        .map(|idx| {
+                                            let item = &this.filtered_startup[idx];
+                                            let item_id = item.id.clone();
+                                            let icon =
+                                                this.icon_cache.get(item.exe_path.as_deref());
 
-                                        h_flex()
-                                            .id(("st-row", idx))
-                                            .w_full()
-                                            .h(px(34.))
-                                            .pl_3p5()
-                                            .pr_4()
-                                            .gap_3()
-                                            .hover(move |s| s.bg(p.surface_hover))
-                                            .items_center()
-                                            .text_xs()
-                                            .child(
-                                                h_flex()
-                                                    .w(COL_ST_NAME)
-                                                    .flex_shrink_0()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .overflow_hidden()
-                                                    .child(render_process_icon(
-                                                        icon,
-                                                        &item.name,
-                                                        18.0,
-                                                        p,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(p.text_primary)
-                                                            .child(item.name.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .w(COL_ST_STATE)
-                                                    .flex_shrink_0()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(render_toggle_switch(
-                                                        ("st-toggle", idx),
-                                                        item.enabled,
-                                                        item.can_toggle,
-                                                        p,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.toggle_startup_item(
-                                                                item_id.clone(),
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .text_color(if item.enabled {
-                                                                p.text_primary
-                                                            } else {
-                                                                p.text_muted
-                                                            })
-                                                            .child(if item.enabled {
-                                                                "Habilitado"
-                                                            } else {
-                                                                "Deshabilitado"
+                                            h_flex()
+                                                .id(("st-row", idx))
+                                                .w_full()
+                                                .h(row_h)
+                                                .pl_3p5()
+                                                .pr_4()
+                                                .gap_3()
+                                                .hover(move |s| s.bg(p.surface_hover))
+                                                .items_center()
+                                                .text_xs()
+                                                .child(
+                                                    h_flex()
+                                                        .w(COL_ST_NAME)
+                                                        .flex_shrink_0()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .overflow_hidden()
+                                                        .child(render_process_icon(
+                                                            icon,
+                                                            &item.name,
+                                                            18.0,
+                                                            p,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.text_primary)
+                                                                .child(item.name.clone()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .w(COL_ST_STATE)
+                                                        .flex_shrink_0()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(render_toggle_switch(
+                                                            ("st-toggle", idx),
+                                                            item.enabled,
+                                                            item.can_toggle,
+                                                            p,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.toggle_startup_item(
+                                                                    item_id.clone(),
+                                                                    cx,
+                                                                );
                                                             }),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(COL_ST_LOC)
-                                                    .flex_shrink_0()
-                                                    .truncate()
-                                                    .text_color(p.text_secondary)
-                                                    .child(item.location.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_color(p.text_muted)
-                                                    .child(item.command.clone()),
-                                            )
-                                    })
-                                    .collect()
-                            }),
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_color(if item.enabled {
+                                                                    p.text_primary
+                                                                } else {
+                                                                    p.text_muted
+                                                                })
+                                                                .child(if item.enabled {
+                                                                    "Habilitado"
+                                                                } else {
+                                                                    "Deshabilitado"
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(COL_ST_LOC)
+                                                        .flex_shrink_0()
+                                                        .truncate()
+                                                        .text_color(p.text_secondary)
+                                                        .child(item.location.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_color(p.text_muted)
+                                                        .child(item.command.clone()),
+                                                )
+                                        })
+                                        .collect()
+                                }),
+                            )
+                            .track_scroll(&self.startup_list_scroll)
+                            .size_full(),
                         )
-                        .track_scroll(&self.startup_list_scroll)
-                        .size_full(),
-                    )
-                    .child(Scrollbar::vertical(&self.startup_list_scroll)),
+                        .child(Scrollbar::vertical(&self.startup_list_scroll))
+                    }),
             )
     }
 }

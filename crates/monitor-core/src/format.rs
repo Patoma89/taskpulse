@@ -1,19 +1,38 @@
-/// Formats a byte count into human-readable IEC/decimal units.
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static USE_DECIMAL_BYTE_UNITS: AtomicBool = AtomicBool::new(false);
+
+/// Enables SI decimal byte units (`1 MB = 1000 KB`) when `true`, or IEC binary (`1024`) when `false`.
+pub fn set_decimal_byte_units(decimal: bool) {
+    USE_DECIMAL_BYTE_UNITS.store(decimal, Ordering::Relaxed);
+}
+
+/// Returns whether SI decimal byte units (`1000`) are active.
+pub fn is_decimal_byte_units() -> bool {
+    USE_DECIMAL_BYTE_UNITS.load(Ordering::Relaxed)
+}
+
+/// Formats a byte count into human-readable IEC (1024) or SI decimal (1000) units.
 pub fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    const TB: f64 = GB * 1024.0;
+    let base = if is_decimal_byte_units() {
+        1000.0
+    } else {
+        1024.0
+    };
+    let kb = base;
+    let mb = kb * base;
+    let gb = mb * base;
+    let tb = gb * base;
 
     let b = bytes as f64;
-    if b >= TB {
-        format!("{:.2} TB", b / TB)
-    } else if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.0} KB", b / KB)
+    if b >= tb {
+        format!("{:.2} TB", b / tb)
+    } else if b >= gb {
+        format!("{:.2} GB", b / gb)
+    } else if b >= mb {
+        format!("{:.1} MB", b / mb)
+    } else if b >= kb {
+        format!("{:.0} KB", b / kb)
     } else {
         format!("{bytes} B")
     }
@@ -22,16 +41,21 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Formats a byte-per-second rate into human-readable units.
 pub fn format_rate(bytes_per_sec: f64) -> String {
     let rate = bytes_per_sec.max(0.0);
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
+    let base = if is_decimal_byte_units() {
+        1000.0
+    } else {
+        1024.0
+    };
+    let kb = base;
+    let mb = kb * base;
+    let gb = mb * base;
 
-    if rate >= GB {
-        format!("{:.2} GB/s", rate / GB)
-    } else if rate >= MB {
-        format!("{:.1} MB/s", rate / MB)
-    } else if rate >= KB {
-        format!("{:.0} KB/s", rate / KB)
+    if rate >= gb {
+        format!("{:.2} GB/s", rate / gb)
+    } else if rate >= mb {
+        format!("{:.1} MB/s", rate / mb)
+    } else if rate >= kb {
+        format!("{:.0} KB/s", rate / kb)
     } else {
         format!("{:.0} B/s", rate)
     }
@@ -79,6 +103,7 @@ mod tests {
 
     #[test]
     fn formats_bytes_and_rates() {
+        set_decimal_byte_units(false);
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
@@ -86,5 +111,16 @@ mod tests {
         assert_eq!(format_rate_unit(125_000.0, true), "1.0 Mbps");
         assert_eq!(format_uptime(3661), "01:01:01");
         assert_eq!(format_uptime(90061), "1d 01:01:01");
+    }
+
+    #[test]
+    fn formats_decimal_byte_units_when_enabled() {
+        set_decimal_byte_units(true);
+        assert!(is_decimal_byte_units());
+        assert_eq!(format_bytes(1_500_000), "1.5 MB");
+        assert_eq!(format_rate(2_500_000.0), "2.5 MB/s");
+        set_decimal_byte_units(false);
+        assert!(!is_decimal_byte_units());
+        assert_eq!(format_bytes(1_048_576), "1.0 MB");
     }
 }
