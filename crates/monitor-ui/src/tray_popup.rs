@@ -291,7 +291,7 @@ impl Render for TrayQuickPanelView {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(p.text_muted)
-                                            .child("v0.2.1"),
+                                            .child(format!("v{}", monitor_core::CURRENT_VERSION)),
                                     ),
                             ),
                     )

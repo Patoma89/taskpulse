@@ -1,9 +1,42 @@
 use gpui_kit::{
-    Bounds, ContentMask, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled as _, canvas, fill,
-    hsla, linear_color_stop, linear_gradient, point, px, size,
+    App, Bounds, ContentMask, Font, FontWeight, Hsla, IntoElement, PathBuilder, Pixels, Point,
+    SharedString, Styled as _, TextAlign, TextRun, Window, canvas, fill, font, hsla,
+    linear_color_stop, linear_gradient, point, px, quad, size,
 };
+use monitor_core::format::format_rate;
 
 const LIVE_WINDOW_SLOTS: usize = 60;
+
+/// Formatting mode for interactive chart hover tooltips.
+#[derive(Clone, Copy)]
+pub enum ChartHoverUnit {
+    Percent,
+    Rate(f64),
+}
+
+impl ChartHoverUnit {
+    fn format(self, value: f32) -> String {
+        match self {
+            Self::Percent => format!("{:.0}%", value.clamp(0.0, 100.0)),
+            Self::Rate(peak_bps) => {
+                let bps = (value.clamp(0.0, 100.0) as f64 / 100.0) * peak_bps.max(1.0);
+                format_rate(bps)
+            }
+        }
+    }
+}
+
+/// Visual & label configuration for interactive hover tooltips in `smooth_dual_area_chart`.
+#[derive(Clone, Copy)]
+pub struct DualChartHover {
+    pub primary_label: &'static str,
+    pub secondary_label: &'static str,
+    pub unit: ChartHoverUnit,
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub text_primary: Hsla,
+    pub text_secondary: Hsla,
+}
 
 /// Evaluates the exact point where the last cubic-Bezier segment crosses `edge_x = left + w`
 /// when points glide rigidly leftward at constant velocity (`B_x(t) = phase`).
@@ -703,7 +736,220 @@ fn paint_smooth_curve(
     }
 }
 
-/// Dual-series smooth area chart for Disk (read/write) and Network (rx/tx) telemetry.
+/// Paints a smooth cubic-Bezier curve using a crisp dashed stroke (`dash_px` on, `gap_px` off).
+fn paint_dashed_curve(
+    points: &[Point<Pixels>],
+    color: Hsla,
+    stroke_width: f32,
+    dash_px: f32,
+    gap_px: f32,
+    window: &mut Window,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut path_builder = PathBuilder::stroke(px(stroke_width));
+    let mut in_dash = true;
+    let mut remaining = dash_px;
+    let mut has_segments = false;
+
+    for pair in points.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        let mid_x = (p0.x + p1.x) * 0.5;
+        let c1 = point(mid_x, p0.y);
+        let c2 = point(mid_x, p1.y);
+
+        let steps = 8;
+        let mut prev = p0;
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let u = 1.0 - t;
+            let x = p0.x * (u * u * u)
+                + c1.x * (3.0 * u * u * t)
+                + c2.x * (3.0 * u * t * t)
+                + p1.x * (t * t * t);
+            let y = p0.y * (u * u * u)
+                + c1.y * (3.0 * u * u * t)
+                + c2.y * (3.0 * u * t * t)
+                + p1.y * (t * t * t);
+            let next = point(x, y);
+
+            let dx: f32 = (next.x - prev.x).into();
+            let dy: f32 = (next.y - prev.y).into();
+            let seg_len = (dx * dx + dy * dy).sqrt();
+            if seg_len < 0.01 {
+                prev = next;
+                continue;
+            }
+            let mut walked = 0.0_f32;
+            while walked < seg_len {
+                let take = remaining.min(seg_len - walked);
+                let frac0 = walked / seg_len;
+                let frac1 = (walked + take) / seg_len;
+                let a = point(
+                    prev.x + (next.x - prev.x) * frac0,
+                    prev.y + (next.y - prev.y) * frac0,
+                );
+                let b = point(
+                    prev.x + (next.x - prev.x) * frac1,
+                    prev.y + (next.y - prev.y) * frac1,
+                );
+                if in_dash {
+                    path_builder.move_to(a);
+                    path_builder.line_to(b);
+                    has_segments = true;
+                }
+                walked += take;
+                remaining -= take;
+                if remaining <= 0.001 {
+                    in_dash = !in_dash;
+                    remaining = if in_dash { dash_px } else { gap_px };
+                }
+            }
+            prev = next;
+        }
+    }
+
+    if has_segments && let Ok(path) = path_builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tooltip_card(
+    anchor_x: Pixels,
+    bounds: Bounds<Pixels>,
+    header: String,
+    row1: (&'static str, String, Hsla),
+    row2: Option<(&'static str, String, Hsla, bool)>,
+    bg: Hsla,
+    border: Hsla,
+    text_primary: Hsla,
+    text_secondary: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let tip_w = px(142.);
+    let tip_h = if row2.is_some() { px(64.) } else { px(44.) };
+    let margin = px(10.);
+    let tx = if anchor_x + margin + tip_w > bounds.origin.x + bounds.size.width {
+        (anchor_x - margin - tip_w).max(bounds.origin.x + px(4.))
+    } else {
+        anchor_x + margin
+    };
+    let ty = bounds.origin.y + px(8.);
+    let tip_bounds = Bounds::new(point(tx, ty), size(tip_w, tip_h));
+
+    window.paint_quad(
+        quad(
+            tip_bounds,
+            px(7.),
+            bg,
+            px(1.),
+            border,
+            gpui_kit::BorderStyle::Solid,
+        ),
+    );
+
+    let f_reg: Font = font("Segoe UI Variable");
+    let mut f_semi = font("Segoe UI Variable");
+    f_semi.weight = FontWeight::SEMIBOLD;
+
+    let paint_text = |text: String,
+                      pos: Point<Pixels>,
+                      size_px: f32,
+                      color: Hsla,
+                      f: Font,
+                      window: &mut Window,
+                      cx: &mut App| {
+        let len = text.len();
+        let run = TextRun {
+            len,
+            font: f,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(SharedString::from(text), px(size_px), &[run], None);
+        let _ = shaped.paint(pos, px(size_px + 3.), TextAlign::Left, None, window, cx);
+    };
+
+    paint_text(
+        header,
+        point(tx + px(10.), ty + px(7.)),
+        10.5,
+        text_secondary,
+        f_reg.clone(),
+        window,
+        cx,
+    );
+
+    let paint_row = |y_off: Pixels,
+                     label: &'static str,
+                     val: String,
+                     col: Hsla,
+                     dashed: bool,
+                     window: &mut Window,
+                     cx: &mut App| {
+        let sy = ty + y_off;
+        if dashed {
+            window.paint_quad(
+                fill(Bounds::new(point(tx + px(10.), sy + px(5.)), size(px(4.), px(2.))), col)
+                    .corner_radii(px(1.)),
+            );
+            window.paint_quad(
+                fill(Bounds::new(point(tx + px(16.), sy + px(5.)), size(px(4.), px(2.))), col)
+                    .corner_radii(px(1.)),
+            );
+        } else {
+            window.paint_quad(
+                fill(Bounds::new(point(tx + px(10.), sy + px(5.)), size(px(10.), px(2.))), col)
+                    .corner_radii(px(1.)),
+            );
+        }
+        paint_text(
+            label.to_string(),
+            point(tx + px(25.), sy - px(1.)),
+            11.0,
+            text_secondary,
+            f_reg.clone(),
+            window,
+            cx,
+        );
+        let vlen = val.len();
+        let vrun = TextRun {
+            len: vlen,
+            font: f_semi.clone(),
+            color: text_primary,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(SharedString::from(val), px(11.0), &[vrun], None);
+        let vx = (tx + tip_w - px(10.) - shaped.width).max(tx + px(68.));
+        let _ = shaped.paint(
+            point(vx, sy - px(1.)),
+            px(14.),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    };
+
+    paint_row(px(25.), row1.0, row1.1, row1.2, false, window, cx);
+    if let Some(r2) = row2 {
+        paint_row(px(44.), r2.0, r2.1, r2.2, r2.3, window, cx);
+    }
+}
+
+/// Dual-series smooth area chart for CPU (total/kernel), Disk (read/write) and Network (rx/tx).
 #[allow(clippy::too_many_arguments)]
 pub fn smooth_dual_area_chart(
     primary: Vec<f32>,
@@ -715,12 +961,16 @@ pub fn smooth_dual_area_chart(
     show_grid: bool,
     stroke_width: f32,
     scroll_phase: f32,
+    dashed_secondary: bool,
+    hover: Option<DualChartHover>,
 ) -> impl IntoElement {
     let phase = scroll_phase;
+    let smooth = scroll_phase >= 0.0;
+    let phase_clamped = scroll_phase.clamp(0.0, 1.0);
 
     canvas(
         |_, _, _| {},
-        move |bounds: Bounds<Pixels>, _, window, _| {
+        move |bounds: Bounds<Pixels>, _, window, cx| {
             let w = bounds.size.width;
             let h = bounds.size.height;
             if w <= px(2.) || h <= px(2.) {
@@ -730,8 +980,8 @@ pub fn smooth_dual_area_chart(
             let left = bounds.origin.x;
             let top = bounds.origin.y;
             let bottom = top + h;
-            let pad_top = px(4.);
-            let pad_bottom = px(3.);
+            let pad_top = px(5.);
+            let pad_bottom = px(4.);
             let plot_h = (h - pad_top - pad_bottom).max(px(1.));
 
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -751,7 +1001,7 @@ pub fn smooth_dual_area_chart(
                         vline.move_to(point(x, top + pad_top));
                         vline.line_to(point(x, bottom - pad_bottom));
                         if let Ok(path) = vline.build() {
-                            window.paint_path(path, grid_color.alpha(0.65));
+                            window.paint_path(path, grid_color.alpha(0.75));
                         }
                     }
                 }
@@ -760,19 +1010,108 @@ pub fn smooth_dual_area_chart(
                 let sec_pts = build_smooth_points(
                     &secondary, safe_max, left, w, bottom, pad_bottom, plot_h, phase,
                 );
-                paint_smooth_curve(
-                    &sec_pts,
-                    bottom,
-                    secondary_color.alpha(0.75),
-                    (stroke_width - 0.3).max(1.0),
-                    0.08,
-                    window,
-                );
+                if dashed_secondary {
+                    paint_dashed_curve(
+                        &sec_pts,
+                        secondary_color.alpha(0.82),
+                        (stroke_width - 0.45).max(1.1),
+                        4.5,
+                        3.5,
+                        window,
+                    );
+                } else {
+                    paint_smooth_curve(
+                        &sec_pts,
+                        bottom,
+                        secondary_color.alpha(0.75),
+                        (stroke_width - 0.3).max(1.0),
+                        0.08,
+                        window,
+                    );
+                }
 
                 let pri_pts = build_smooth_points(
                     &primary, safe_max, left, w, bottom, pad_bottom, plot_h, phase,
                 );
-                paint_smooth_curve(&pri_pts, bottom, primary_color, stroke_width, 0.18, window);
+                paint_smooth_curve(&pri_pts, bottom, primary_color, stroke_width, 0.17, window);
+
+                // Subtle live beacon on the leading right edge
+                if smooth && pri_pts.len() >= 3
+                    && let Some(beacon) = bezier_edge_point(&pri_pts, left + w, phase_clamped)
+                {
+                    let dot = px(5.);
+                    let hd = dot * 0.5;
+                    let halo = px(10.);
+                    let hh = halo * 0.5;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(point(beacon.x - hh, beacon.y - hh), size(halo, halo)),
+                            primary_color.alpha(0.20),
+                        )
+                        .corner_radii(hh),
+                    );
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(point(beacon.x - hd, beacon.y - hd), size(dot, dot)),
+                            primary_color,
+                        )
+                        .corner_radii(hd),
+                    );
+                }
+
+                if let Some(cfg) = hover {
+                    let mouse = window.mouse_position();
+                    if bounds.contains(&mouse) {
+                        let rx = ((mouse.x - left) / w).clamp(0.0, 1.0);
+                        let (v1, secs_ago) = sample_at_ratio(&primary, rx);
+                        let (v2, _) = sample_at_ratio(&secondary, rx);
+                        let hx = left + w * rx;
+                        let hy1 = bottom - pad_bottom - plot_h * (v1 / safe_max).clamp(0.0, 1.0);
+                        let hy2 = bottom - pad_bottom - plot_h * (v2 / safe_max).clamp(0.0, 1.0);
+
+                        let mut guide = PathBuilder::stroke(px(1.));
+                        guide.move_to(point(hx, top));
+                        guide.line_to(point(hx, bottom));
+                        if let Ok(gpath) = guide.build() {
+                            window.paint_path(gpath, primary_color.alpha(0.40));
+                        }
+
+                        let d1 = px(6.);
+                        let hd1 = d1 * 0.5;
+                        window.paint_quad(
+                            fill(Bounds::new(point(hx - hd1, hy1 - hd1), size(d1, d1)), primary_color)
+                                .corner_radii(hd1),
+                        );
+                        let d2 = px(5.);
+                        let hd2 = d2 * 0.5;
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(point(hx - hd2, hy2 - hd2), size(d2, d2)),
+                                secondary_color,
+                            )
+                            .corner_radii(hd2),
+                        );
+
+                        paint_tooltip_card(
+                            hx,
+                            bounds,
+                            format!("Hace {secs_ago} s"),
+                            (cfg.primary_label, cfg.unit.format(v1), primary_color),
+                            Some((
+                                cfg.secondary_label,
+                                cfg.unit.format(v2),
+                                secondary_color,
+                                dashed_secondary,
+                            )),
+                            cfg.bg,
+                            cfg.border,
+                            cfg.text_primary,
+                            cfg.text_secondary,
+                            window,
+                            cx,
+                        );
+                    }
+                }
             });
         },
     )

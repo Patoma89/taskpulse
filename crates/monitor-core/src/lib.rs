@@ -14,6 +14,7 @@ pub mod services;
 pub mod settings;
 pub mod startup;
 pub mod tray;
+pub mod updater;
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -51,6 +52,11 @@ pub use settings::{
 pub use startup::{StartupEntry, list_startup_items, set_startup_enabled};
 pub use tray::{
     TrayController, TrayEvent, TrayWorkArea, hide_main_window, show_main_window, toggle_main_window,
+};
+pub use updater::{
+    CURRENT_VERSION, UpdateCheckOutcome, UpdateReleaseInfo, check_for_updates,
+    download_and_prepare_update, is_allowed_download_url, is_newer_version, launch_update_swapper,
+    parse_semver,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

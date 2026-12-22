@@ -5,12 +5,12 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use monitor_core::{PawnIoState, reveal_in_explorer, settings_path};
+use monitor_core::{CURRENT_VERSION, PawnIoState, reveal_in_explorer, settings_path};
 
 use crate::palette::{
     AccentPreset, BackdropMode, UiPalette, render_labeled_toggle_switch, tabular_nums,
 };
-use crate::{MonitorView, SettingsSection};
+use crate::{MonitorView, SettingsSection, UpdateUiState};
 
 impl MonitorView {
     fn active_settings_section(&self) -> SettingsSection {
@@ -187,6 +187,13 @@ impl MonitorView {
                     .flex_1()
                     .h_full()
                     .min_w_0()
+                    .mr_2()
+                    .mb_1p5()
+                    .rounded(px(10.))
+                    .bg(p.layer_bg)
+                    .border_1()
+                    .border_color(p.card_border)
+                    .overflow_hidden()
                     .when_some(self.settings_feedback.as_ref(), |col, (ok, msg)| {
                         let tone = if *ok { p.success } else { p.danger };
                         col.child(
@@ -1799,6 +1806,125 @@ impl MonitorView {
 
     fn render_settings_updates(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.settings;
+        let (card_title, card_desc, card_control): (String, String, AnyElement) =
+            match &self.update_state {
+                UpdateUiState::Idle => (
+                    "Actualizaciones de TaskPulse".to_string(),
+                    format!(
+                        "Versión actual v{CURRENT_VERSION} · Estable · Suite Pulse (github.com/Patoma89/taskpulse)"
+                    ),
+                    Button::new("upd-check")
+                        .small()
+                        .secondary()
+                        .cursor_pointer()
+                        .icon(Icon::new(IconName::RefreshCw))
+                        .label("Buscar actualizaciones")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_check_for_updates(true, cx);
+                        }))
+                        .into_any_element(),
+                ),
+                UpdateUiState::Checking => (
+                    "Comprobando actualizaciones...".to_string(),
+                    "Consultando GitHub Releases y Patoma89 App Center.".to_string(),
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(p.surface_elevated)
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child("Buscando...")
+                        .into_any_element(),
+                ),
+                UpdateUiState::UpToDate { latest } => (
+                    "TaskPulse está actualizado".to_string(),
+                    format!("Versión actual v{CURRENT_VERSION} (última publicada: v{latest})."),
+                    Button::new("upd-check")
+                        .small()
+                        .secondary()
+                        .cursor_pointer()
+                        .icon(Icon::new(IconName::RefreshCw))
+                        .label("Buscar actualizaciones")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_check_for_updates(true, cx);
+                        }))
+                        .into_any_element(),
+                ),
+                UpdateUiState::Available(info) => {
+                    let info_install = info.clone();
+                    let rel_url = info.release_url.clone();
+                    (
+                        format!("Nueva versión v{} disponible", info.version),
+                        format!("Versión instalada v{CURRENT_VERSION} → lista para descargar e instalar."),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("upd-notes")
+                                    .small()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .label("Ver notas")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_external_link(&rel_url, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("upd-install")
+                                    .small()
+                                    .primary()
+                                    .cursor_pointer()
+                                    .icon(Icon::new(IconName::Download))
+                                    .label("Descargar e instalar")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_install_update(info_install.clone(), cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                    )
+                }
+                UpdateUiState::Downloading { version } => (
+                    format!("Descargando v{version}..."),
+                    "Obteniendo el ejecutable portable desde GitHub Releases.".to_string(),
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(p.accent.alpha(0.14))
+                        .text_xs()
+                        .text_color(p.accent)
+                        .child("Descargando...")
+                        .into_any_element(),
+                ),
+                UpdateUiState::Installing { version } => (
+                    format!("Instalando v{version}..."),
+                    "Reemplazando el ejecutable y reiniciando TaskPulse.".to_string(),
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(p.success.alpha(0.14))
+                        .text_xs()
+                        .text_color(p.success)
+                        .child("Reiniciando...")
+                        .into_any_element(),
+                ),
+                UpdateUiState::Error(msg) => (
+                    "No se pudo comprobar actualizaciones".to_string(),
+                    msg.clone(),
+                    Button::new("upd-retry")
+                        .small()
+                        .secondary()
+                        .cursor_pointer()
+                        .icon(Icon::new(IconName::RefreshCw))
+                        .label("Reintentar")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_check_for_updates(true, cx);
+                        }))
+                        .into_any_element(),
+                ),
+            };
 
         v_flex()
             .gap(px(4.))
@@ -1806,20 +1932,10 @@ impl MonitorView {
             .child(settings_header("Actualizaciones", p))
             .child(settings_card(
                 IconName::Download,
-                "TaskPulse está actualizado",
-                "Versión actual 0.2.1 · Estable · Suite Pulse (github.com/Patoma89/taskpulse)",
+                card_title,
+                card_desc,
                 p,
-                Button::new("upd-check")
-                    .small()
-                    .secondary()
-                    .icon(Icon::new(IconName::RefreshCw))
-                    .label("Buscar actualizaciones")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_external_link(
-                            "https://github.com/Patoma89/taskpulse/releases",
-                            cx,
-                        );
-                    })),
+                card_control,
             ))
             .child(settings_card(
                 IconName::RefreshCw,
@@ -2412,7 +2528,11 @@ fn card_icon_box(icon: IconName, p: UiPalette) -> impl IntoElement {
         .child(Icon::new(icon).size(px(16.)).text_color(p.text_secondary))
 }
 
-fn card_title_desc(title: &'static str, description: &'static str, p: UiPalette) -> impl IntoElement {
+fn card_title_desc(
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    p: UiPalette,
+) -> impl IntoElement {
     v_flex()
         .flex_1()
         .min_w_0()
@@ -2422,15 +2542,20 @@ fn card_title_desc(title: &'static str, description: &'static str, p: UiPalette)
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_primary)
-                .child(title),
+                .child(title.into()),
         )
-        .child(div().text_xs().text_color(p.text_muted).child(description))
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(description.into()),
+        )
 }
 
 fn settings_card(
     icon: IconName,
-    title: &'static str,
-    description: &'static str,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
     p: UiPalette,
     control: impl IntoElement,
 ) -> impl IntoElement {

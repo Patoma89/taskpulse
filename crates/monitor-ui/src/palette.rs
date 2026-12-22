@@ -120,12 +120,17 @@ pub struct UiPalette {
     pub is_dark: bool,
     pub shell_bg: Hsla,
     pub canvas_bg: Hsla,
+    pub layer_bg: Hsla,
     pub surface: Hsla,
     pub surface_elevated: Hsla,
     pub surface_hover: Hsla,
     pub surface_selected: Hsla,
     pub card_bg: Hsla,
     pub card_border: Hsla,
+    pub plot_bg: Hsla,
+    pub plot_border: Hsla,
+    pub grid_line: Hsla,
+    pub nav_active_bg: Hsla,
     pub popup_bg: Hsla,
     pub track_bg: Hsla,
     pub border_subtle: Hsla,
@@ -149,8 +154,8 @@ impl UiPalette {
     pub fn for_mode(is_dark: bool, backdrop: BackdropMode, accent: AccentPreset) -> Self {
         let translucent = backdrop != BackdropMode::Opaque;
         let shell_alpha = match backdrop {
-            BackdropMode::MicaAlt => 0.72,
-            BackdropMode::Acrylic => 0.56,
+            BackdropMode::MicaAlt => 0.66,
+            BackdropMode::Acrylic => 0.52,
             BackdropMode::Opaque => 1.0,
         };
         let canvas_alpha = if translucent { 0.86 } else { 1.0 };
@@ -161,18 +166,23 @@ impl UiPalette {
         if is_dark {
             Self {
                 is_dark: true,
-                shell_bg: hsla(225. / 360., 0.08, 0.09, shell_alpha),
-                canvas_bg: hsla(225. / 360., 0.07, 0.11, canvas_alpha),
-                surface: hsla(225. / 360., 0.07, 0.145, card_alpha),
-                surface_elevated: hsla(225. / 360., 0.07, 0.185, elevated_alpha),
-                surface_hover: hsla(225. / 360., 0.08, 0.22, 0.72),
+                shell_bg: hsla(225. / 360., 0.08, 0.11, shell_alpha),
+                canvas_bg: hsla(225. / 360., 0.07, 0.125, canvas_alpha),
+                layer_bg: hsla(225. / 360., 0.07, 0.145, if translucent { 0.78 } else { 1.0 }),
+                surface: hsla(225. / 360., 0.07, 0.155, card_alpha),
+                surface_elevated: hsla(225. / 360., 0.07, 0.195, elevated_alpha),
+                surface_hover: hsla(225. / 360., 0.08, 0.23, 0.72),
                 surface_selected: accent_color.alpha(0.16),
                 card_bg: hsla(0., 0., 1., 0.036),
                 card_border: hsla(0., 0., 1., 0.068),
+                plot_bg: hsla(225. / 360., 0.08, 0.105, 0.52),
+                plot_border: hsla(0., 0., 1., 0.085),
+                grid_line: hsla(0., 0., 1., 0.048),
+                nav_active_bg: hsla(0., 0., 1., 0.068),
                 popup_bg: rgb(0x1f2228).into(),
                 track_bg: hsla(0., 0., 1., 0.09),
-                border_subtle: hsla(220. / 360., 0.14, 0.70, 0.055),
-                border_strong: hsla(220. / 360., 0.14, 0.72, 0.11),
+                border_subtle: hsla(220. / 360., 0.14, 0.70, 0.065),
+                border_strong: hsla(220. / 360., 0.14, 0.72, 0.12),
                 text_primary: rgb(0xf1f3f5).into(),
                 text_secondary: rgb(0xb4bcc8).into(),
                 text_muted: rgb(0x8e96a4).into(),
@@ -190,14 +200,19 @@ impl UiPalette {
         } else {
             Self {
                 is_dark: false,
-                shell_bg: hsla(220. / 360., 0.16, 0.95, shell_alpha),
-                canvas_bg: hsla(220. / 360., 0.14, 0.97, if translucent { 0.88 } else { 1.0 }),
+                shell_bg: hsla(220. / 360., 0.16, 0.94, shell_alpha),
+                canvas_bg: hsla(220. / 360., 0.14, 0.96, if translucent { 0.88 } else { 1.0 }),
+                layer_bg: hsla(0., 0., 1., if translucent { 0.82 } else { 1.0 }),
                 surface: hsla(0., 0., 1., if translucent { 0.90 } else { 1.0 }),
                 surface_elevated: hsla(220. / 360., 0.14, 0.93, if translucent { 0.92 } else { 1.0 }),
                 surface_hover: hsla(220. / 360., 0.16, 0.89, 0.86),
                 surface_selected: accent_color.alpha(0.12),
                 card_bg: hsla(0., 0., 1., 0.88),
                 card_border: hsla(220. / 360., 0.14, 0.10, 0.09),
+                plot_bg: hsla(220. / 360., 0.16, 0.96, 0.85),
+                plot_border: hsla(220. / 360., 0.14, 0.10, 0.12),
+                grid_line: hsla(220. / 360., 0.14, 0.10, 0.065),
+                nav_active_bg: hsla(0., 0., 0., 0.055),
                 popup_bg: rgb(0xf8fafc).into(),
                 track_bg: hsla(0., 0., 0., 0.10),
                 border_subtle: hsla(220. / 360., 0.14, 0.10, 0.085),
@@ -244,6 +259,42 @@ pub fn card_shadow(is_dark: bool) -> Vec<BoxShadow> {
 /// OpenType tabular figures (`tnum`) so live numbers never jitter horizontally.
 pub fn tabular_nums() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
+/// Formats an integer with dot thousands separators (`5479` -> `"5.479"`).
+pub fn format_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Splits a metric string into `(value, optional_unit)` so WinUI 3 KPIs can render
+/// the numeric figure large and crisp with a smaller muted unit on the same baseline.
+pub fn split_value_unit(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim();
+    if let Some(stripped) = trimmed.strip_suffix('%') {
+        return (stripped.trim_end(), Some("%"));
+    }
+    if let Some((head, tail)) = trimmed.rsplit_once(' ')
+        && !head.is_empty()
+        && tail
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '°')
+    {
+        return (head, Some(tail));
+    }
+    (trimmed, None)
 }
 
 /// Computes a deterministic pleasant hue `[0.0, 1.0)` for process fallback badges.

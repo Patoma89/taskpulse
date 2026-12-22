@@ -7,9 +7,10 @@ use gpui_kit::*;
 use monitor_core::format::{format_bytes, format_percent, format_rate, format_uptime};
 
 use crate::charts::{
-    normalize_rates_with_ceiling, smooth_area_chart, smooth_dual_area_chart,
+    ChartHoverUnit, DualChartHover, normalize_rates_with_ceiling, smooth_area_chart,
+    smooth_dual_area_chart,
 };
-use crate::palette::{UiPalette, tabular_nums};
+use crate::palette::{UiPalette, split_value_unit, tabular_nums};
 use crate::{MonitorView, PerfSection};
 
 fn tail_60_f32(deque: &std::collections::VecDeque<f32>) -> Vec<f32> {
@@ -167,7 +168,6 @@ impl MonitorView {
                     .px_2()
                     .py_2p5()
                     .gap_1()
-                    .bg(p.shell_bg.alpha(0.32))
                     .child(self.perf_rail_card(
                         "rail-cpu",
                         PerfSection::Cpu,
@@ -249,12 +249,16 @@ impl MonitorView {
                     .flex_1()
                     .h_full()
                     .min_w_0()
-                    .rounded_tl(px(10.))
-                    .bg(p.canvas_bg.alpha(0.42))
+                    .mr_2()
+                    .mb_1p5()
+                    .rounded(px(10.))
+                    .bg(p.layer_bg)
+                    .border_1()
+                    .border_color(p.card_border)
                     .when(self.perf_detail_view, |el| el.overflow_y_scroll())
                     .px_6()
-                    .py_4()
-                    .gap_3()
+                    .py_5()
+                    .gap_3p5()
                     .child(match self.perf_section {
                         PerfSection::Cpu => self
                             .render_perf_cpu(
@@ -315,14 +319,9 @@ impl MonitorView {
     ) -> impl IntoElement {
         let active = self.perf_section == section;
         let bg = if active {
-            p.surface_elevated.alpha(0.65)
+            p.nav_active_bg
         } else {
             gpui_kit::transparent_black()
-        };
-        let plot_bg = if p.is_dark {
-            hsla(0., 0., 0., 0.25)
-        } else {
-            p.surface.alpha(0.85)
         };
 
         h_flex()
@@ -332,7 +331,7 @@ impl MonitorView {
             .py_1p5()
             .rounded(px(8.))
             .bg(bg)
-            .hover(move |s| s.bg(p.surface_hover.alpha(0.55)))
+            .hover(move |s| s.bg(p.nav_active_bg.alpha(0.85)))
             .cursor_pointer()
             .items_center()
             .gap_2()
@@ -382,19 +381,19 @@ impl MonitorView {
             )
             .child(
                 div()
-                    .w(px(62.))
-                    .h(px(34.))
+                    .w(px(64.))
+                    .h(px(36.))
                     .flex_shrink_0()
-                    .rounded(px(4.))
-                    .bg(plot_bg)
+                    .rounded(px(5.))
+                    .bg(p.plot_bg)
                     .border_1()
-                    .border_color(accent.alpha(0.32))
+                    .border_color(p.plot_border)
                     .p(px(2.))
                     .child(smooth_area_chart(
                         series,
                         100.0,
                         accent,
-                        p.border_subtle,
+                        p.grid_line,
                         false,
                         1.25,
                         scroll_phase,
@@ -425,7 +424,7 @@ impl MonitorView {
                     .gap_3()
                     .child(
                         div()
-                            .text_xl()
+                            .text_size(px(22.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child(title),
@@ -435,9 +434,9 @@ impl MonitorView {
                             h_flex()
                                 .p(px(2.))
                                 .rounded(px(6.))
-                                .bg(p.surface.alpha(0.65))
+                                .bg(p.card_bg)
                                 .border_1()
-                                .border_color(p.border_subtle)
+                                .border_color(p.card_border)
                                 .gap(px(2.))
                                 .child(
                                     div()
@@ -446,7 +445,7 @@ impl MonitorView {
                                         .py_1()
                                         .rounded(px(4.))
                                         .bg(if !is_detail {
-                                            p.surface_elevated
+                                            p.nav_active_bg
                                         } else {
                                             gpui_kit::transparent_black()
                                         })
@@ -795,7 +794,7 @@ impl MonitorView {
                                             temp_series,
                                             100.0,
                                             p.cpu,
-                                            p.border_subtle,
+                                            p.grid_line,
                                             self.settings.show_chart_grid,
                                             1.7,
                                             scroll_phase,
@@ -815,7 +814,7 @@ impl MonitorView {
                                             freq_series,
                                             6.0,
                                             p.cpu,
-                                            p.border_subtle,
+                                            p.grid_line,
                                             self.settings.show_chart_grid,
                                             1.7,
                                             scroll_phase,
@@ -1177,11 +1176,21 @@ impl MonitorView {
                     kernel_series,
                     100.0,
                     p.cpu,
-                    p.cpu.alpha(0.55),
-                    p.border_subtle,
+                    p.cpu.alpha(0.72),
+                    p.grid_line,
                     self.settings.show_chart_grid,
                     1.8,
                     scroll_phase,
+                    true,
+                    Some(DualChartHover {
+                        primary_label: "Total",
+                        secondary_label: "Núcleo",
+                        unit: ChartHoverUnit::Percent,
+                        bg: p.popup_bg,
+                        border: p.border_strong,
+                        text_primary: p.text_primary,
+                        text_secondary: p.text_secondary,
+                    }),
                 ),
                 p,
             ))
@@ -1636,7 +1645,7 @@ impl MonitorView {
                     series,
                     100.0,
                     p.memory,
-                    p.border_subtle,
+                    p.grid_line,
                     self.settings.show_chart_grid,
                     1.8,
                     scroll_phase,
@@ -1928,7 +1937,7 @@ impl MonitorView {
                                         .child(thin_bar(
                                             life_left as f32,
                                             if health_ok { p.success } else { p.warning },
-                                            p.border_subtle,
+                                            p.grid_line,
                                         ))
                                         .child(
                                             div()
@@ -2434,7 +2443,7 @@ impl MonitorView {
                     activity_series,
                     100.0,
                     p.disk,
-                    p.border_subtle,
+                    p.grid_line,
                     self.settings.show_chart_grid,
                     1.7,
                     scroll_phase,
@@ -2453,11 +2462,21 @@ impl MonitorView {
                     write_series,
                     100.0,
                     p.disk,
-                    p.disk.alpha(0.55),
-                    p.border_subtle,
+                    p.disk.alpha(0.72),
+                    p.grid_line,
                     self.settings.show_chart_grid,
                     1.7,
                     scroll_phase,
+                    true,
+                    Some(DualChartHover {
+                        primary_label: "Lectura",
+                        secondary_label: "Escritura",
+                        unit: ChartHoverUnit::Rate(rw_peak),
+                        bg: p.popup_bg,
+                        border: p.border_strong,
+                        text_primary: p.text_primary,
+                        text_secondary: p.text_secondary,
+                    }),
                 ),
                 p,
             ))
@@ -2579,11 +2598,21 @@ impl MonitorView {
                     tx_series,
                     100.0,
                     p.network,
-                    p.network.alpha(0.55),
-                    p.border_subtle,
+                    p.network.alpha(0.72),
+                    p.grid_line,
                     self.settings.show_chart_grid,
                     1.8,
                     scroll_phase,
+                    true,
+                    Some(DualChartHover {
+                        primary_label: "Recepción",
+                        secondary_label: "Envío",
+                        unit: ChartHoverUnit::Rate(peak_rate),
+                        bg: p.popup_bg,
+                        border: p.border_strong,
+                        text_primary: p.text_primary,
+                        text_secondary: p.text_secondary,
+                    }),
                 ),
                 p,
             ))
@@ -2808,7 +2837,7 @@ impl MonitorView {
                                 util_series,
                                 100.0,
                                 p.gpu,
-                                p.border_subtle,
+                                p.grid_line,
                                 self.settings.show_chart_grid,
                                 1.6,
                                 scroll_phase,
@@ -2828,7 +2857,7 @@ impl MonitorView {
                                 temp_series,
                                 100.0,
                                 p.gpu,
-                                p.border_subtle,
+                                p.grid_line,
                                 self.settings.show_chart_grid,
                                 1.6,
                                 scroll_phase,
@@ -2857,7 +2886,7 @@ impl MonitorView {
                                 vram_series,
                                 100.0,
                                 p.gpu,
-                                p.border_subtle,
+                                p.grid_line,
                                 self.settings.show_chart_grid,
                                 1.6,
                                 scroll_phase,
@@ -2879,7 +2908,7 @@ impl MonitorView {
                                 shared_pct_series,
                                 100.0,
                                 p.gpu,
-                                p.border_subtle,
+                                p.grid_line,
                                 self.settings.show_chart_grid,
                                 1.4,
                                 scroll_phase,
@@ -3038,12 +3067,6 @@ fn perf_plot_box_flex(
     chart: impl IntoElement,
     p: UiPalette,
 ) -> impl IntoElement {
-    let plot_bg = if p.is_dark {
-        hsla(0., 0., 0., 0.22)
-    } else {
-        p.surface.alpha(0.82)
-    };
-
     v_flex()
         .w_full()
         .h_full()
@@ -3063,10 +3086,10 @@ fn perf_plot_box_flex(
                 .w_full()
                 .flex_1()
                 .min_h(px((min_height_px - 36.0).max(80.0)))
-                .rounded(px(4.))
-                .bg(plot_bg)
+                .rounded(px(6.))
+                .bg(p.plot_bg)
                 .border_1()
-                .border_color(accent.alpha(0.28))
+                .border_color(p.plot_border)
                 .p(px(1.))
                 .child(chart),
         )
@@ -3077,9 +3100,33 @@ fn perf_plot_box_flex(
                 .text_color(p.text_muted)
                 .child("60 segundos")
                 .child(if bottom_note.is_empty() {
-                    "0".to_string()
+                    div().child("0").into_any_element()
+                } else if let Some((l1, l2)) = bottom_note.split_once(" · ") {
+                    h_flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().w(px(10.)).h(px(2.)).rounded_full().bg(accent))
+                                .child(div().text_color(p.text_secondary).child(l1.to_string())),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .gap(px(2.))
+                                        .child(div().w(px(4.)).h(px(2.)).rounded_full().bg(accent.alpha(0.72)))
+                                        .child(div().w(px(4.)).h(px(2.)).rounded_full().bg(accent.alpha(0.72))),
+                                )
+                                .child(div().text_color(p.text_muted).child(l2.to_string())),
+                        )
+                        .into_any_element()
                 } else {
-                    bottom_note
+                    div().child(bottom_note).into_any_element()
                 }),
         )
 }
@@ -3089,16 +3136,10 @@ fn perf_plot_box(
     right_max: String,
     height_px: f32,
     bottom_note: String,
-    accent: Hsla,
+    _accent: Hsla,
     chart: impl IntoElement,
     p: UiPalette,
 ) -> impl IntoElement {
-    let plot_bg = if p.is_dark {
-        hsla(0., 0., 0., 0.22)
-    } else {
-        p.surface.alpha(0.82)
-    };
-
     v_flex()
         .w_full()
         .gap_1()
@@ -3114,10 +3155,10 @@ fn perf_plot_box(
             div()
                 .w_full()
                 .h(px(height_px))
-                .rounded(px(4.))
-                .bg(plot_bg)
+                .rounded(px(6.))
+                .bg(p.plot_bg)
                 .border_1()
-                .border_color(accent.alpha(0.28))
+                .border_color(p.plot_border)
                 .p(px(1.))
                 .child(chart),
         )
@@ -3141,17 +3182,35 @@ fn flat_kpi(
     sub: Option<String>,
     p: UiPalette,
 ) -> impl IntoElement {
+    let (num_part, unit_part) = split_value_unit(&value);
+    let num_owned = num_part.to_string();
+    let unit_owned = unit_part.map(|u| u.to_string());
+
     v_flex()
-        .min_w(px(88.))
+        .min_w(px(90.))
         .gap(px(2.))
         .child(div().text_size(px(11.)).text_color(p.text_muted).child(label))
         .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
+            h_flex()
+                .items_baseline()
+                .gap_1()
                 .font_features(tabular_nums())
-                .text_color(p.text_primary)
-                .child(value),
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(p.text_primary)
+                        .child(num_owned),
+                )
+                .when_some(unit_owned, |row, u| {
+                    row.child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child(u),
+                    )
+                }),
         )
         .when_some(sub, |col, s| {
             col.child(
@@ -3194,12 +3253,12 @@ fn soft_card(title: &'static str, p: UiPalette, body: impl IntoElement) -> impl 
     v_flex()
         .w_full()
         .px_4()
-        .py_3()
+        .py_3p5()
         .rounded(px(8.))
-        .bg(p.surface.alpha(0.68))
+        .bg(p.card_bg)
         .border_1()
-        .border_color(p.border_subtle)
-        .gap_2()
+        .border_color(p.card_border)
+        .gap_2p5()
         .child(
             div()
                 .text_sm()

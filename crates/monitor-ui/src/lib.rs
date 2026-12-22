@@ -26,24 +26,26 @@ use gpui_kit::*;
 
 use monitor_core::format::{format_bytes, format_uptime, set_decimal_byte_units};
 use monitor_core::{
-    AppSettings, ConnectionEntry, FileLocker, NvmeSmartInfo, PawnIoState, ProcessDetails,
+    AppSettings, CURRENT_VERSION, ConnectionEntry, FileLocker, NvmeSmartInfo, PawnIoState, ProcessDetails,
     ProcessEntry, ProcessPriority, ProcessRule, ServiceEntry, ServiceStartMode, SortColumn,
     SortOrder, StartupEntry, SystemMonitor, SystemSnapshot, TrayController, TrayEvent, TrayWorkArea,
-    delete_service, download_pawnio_modules, export_settings_backup, filter_and_sort_processes,
-    find_file_lockers, hide_main_window, import_settings_json, inspect_process_details,
-    is_autostart_enabled, is_process_elevated, is_taskmgr_replaced, list_connections,
-    list_services, list_startup_items, load_settings, open_url, open_windows_task_manager,
-    pawnio_status, read_nvme_smart, reconnect_pawnio, relaunch_as_admin, restart_service,
-    reveal_in_explorer, save_settings, set_autostart_enabled, set_efficiency_mode,
-    set_pawnio_enabled, set_process_priority, set_process_suspended, set_service_start_mode,
-    set_startup_enabled, set_taskmgr_replaced, show_main_window, start_service, stop_service,
-    terminate_pids, terminate_process, terminate_process_tree, toggle_main_window,
+    UpdateCheckOutcome, UpdateReleaseInfo, check_for_updates, delete_service,
+    download_and_prepare_update, download_pawnio_modules, export_settings_backup,
+    filter_and_sort_processes, find_file_lockers, hide_main_window, import_settings_json,
+    inspect_process_details, is_autostart_enabled, is_process_elevated, is_taskmgr_replaced,
+    launch_update_swapper, list_connections, list_services, list_startup_items, load_settings,
+    open_url, open_windows_task_manager, pawnio_status, read_nvme_smart, reconnect_pawnio,
+    relaunch_as_admin, restart_service, reveal_in_explorer, save_settings, set_autostart_enabled,
+    set_efficiency_mode, set_pawnio_enabled, set_process_priority, set_process_suspended,
+    set_service_start_mode, set_startup_enabled, set_taskmgr_replaced, show_main_window,
+    start_service, stop_service, terminate_pids, terminate_process, terminate_process_tree,
+    toggle_main_window,
 };
 use tray_popup::{TrayHoverView, TrayQuickPanelView, TraySharedState, popup_bounds_above_taskbar};
 
 use icon_cache::ProcessIconCache;
 pub use palette::BackdropMode;
-use palette::{AccentPreset, UiPalette, card_shadow, tabular_nums};
+use palette::{AccentPreset, UiPalette, card_shadow, format_thousands, tabular_nums};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorTab {
@@ -233,6 +235,17 @@ pub(crate) struct ServiceContextMenu {
 }
 
 #[derive(Clone)]
+pub(crate) enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate { latest: String },
+    Available(UpdateReleaseInfo),
+    Downloading { version: String },
+    Installing { version: String },
+    Error(String),
+}
+
+#[derive(Clone)]
 pub(crate) enum PendingKillAction {
     Single {
         pid: u32,
@@ -382,7 +395,9 @@ pub struct MonitorView {
     _sampler_task: Task<()>,
     _tray_task: Task<()>,
     _anim_30fps_task: Task<()>,
+    update_state: UpdateUiState,
     _pawnio_task: Option<Task<()>>,
+    _update_task: Option<Task<()>>,
 }
 
 impl MonitorView {
@@ -715,7 +730,9 @@ impl MonitorView {
             _sampler_task: sampler_task,
             _tray_task: tray_task,
             _anim_30fps_task: anim_30fps_task,
+            update_state: UpdateUiState::Idle,
             _pawnio_task: None,
+            _update_task: None,
         };
         view.update_rate_ceilings();
         view.update_process_trends();
@@ -725,6 +742,33 @@ impl MonitorView {
             && view.snapshot.sensors.pawnio_status.state == PawnIoState::ModulesMissing
         {
             view.trigger_download_pawnio_modules(cx);
+        }
+        if view.settings.auto_check_updates {
+            let source = view.settings.download_source.clone();
+            let auto_upd = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2500))
+                    .await;
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { check_for_updates(&source) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    match res {
+                        Ok(UpdateCheckOutcome::Available(info)) => {
+                            view.update_state = UpdateUiState::Available(info);
+                        }
+                        Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                            view.update_state = UpdateUiState::UpToDate { latest };
+                        }
+                        Err(_) => {
+                            view.update_state = UpdateUiState::Idle;
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+            view._update_task = Some(auto_upd);
         }
         view
     }
@@ -2216,6 +2260,118 @@ impl MonitorView {
         cx.notify();
     }
 
+    pub(crate) fn trigger_check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Installing { .. }
+        ) {
+            return;
+        }
+        if manual {
+            self.update_state = UpdateUiState::Checking;
+            self.settings_feedback = None;
+            self.about_feedback = None;
+            cx.notify();
+        }
+        let source = self.settings.download_source.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_for_updates(&source) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(UpdateCheckOutcome::Available(info)) => {
+                        let ver = info.version.clone();
+                        view.update_state = UpdateUiState::Available(info);
+                        if manual {
+                            let msg = format!("Nueva versión v{ver} disponible para instalar.");
+                            view.settings_feedback = Some((true, msg.clone()));
+                            view.about_feedback = Some((true, msg));
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                        view.update_state = UpdateUiState::UpToDate {
+                            latest: latest.clone(),
+                        };
+                        if manual {
+                            let msg = format!("Ya estás usando la última versión (v{latest}).");
+                            view.settings_feedback = Some((true, msg.clone()));
+                            view.about_feedback = Some((true, msg));
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            view.update_state = UpdateUiState::Error(err.clone());
+                            view.settings_feedback = Some((false, err.clone()));
+                            view.about_feedback = Some((false, err));
+                        } else {
+                            view.update_state = UpdateUiState::Idle;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._update_task = Some(task);
+    }
+
+    pub(crate) fn trigger_install_update(
+        &mut self,
+        info: UpdateReleaseInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. } | UpdateUiState::Installing { .. }
+        ) {
+            return;
+        }
+        let ver = info.version.clone();
+        self.update_state = UpdateUiState::Downloading {
+            version: ver.clone(),
+        };
+        self.settings_feedback = Some((
+            true,
+            format!("Descargando TaskPulse v{ver} desde GitHub Releases..."),
+        ));
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let dl_res = cx
+                .background_executor()
+                .spawn(async move { download_and_prepare_update(&info) })
+                .await;
+            let _ = this.update(cx, |view, cx| match dl_res {
+                Ok(staged_path) => {
+                    view.update_state = UpdateUiState::Installing {
+                        version: ver.clone(),
+                    };
+                    match launch_update_swapper(&staged_path) {
+                        Ok(()) => {
+                            view.quit_app(cx);
+                        }
+                        Err(err) => {
+                            view.update_state = UpdateUiState::Error(err.clone());
+                            view.settings_feedback = Some((false, err.clone()));
+                            view.about_feedback = Some((false, err));
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(err) => {
+                    view.update_state = UpdateUiState::Error(err.clone());
+                    view.settings_feedback = Some((false, err.clone()));
+                    view.about_feedback = Some((false, err));
+                    cx.notify();
+                }
+            });
+        });
+        self._update_task = Some(task);
+    }
+
     pub(crate) fn open_external_link(&mut self, url: &str, cx: &mut Context<Self>) {
         if let Err(err) = open_url(url) {
             let msg = err.to_string();
@@ -2233,7 +2389,7 @@ impl MonitorView {
             .map(|g| g.name.as_str())
             .unwrap_or("Sin GPU DXGI");
         let report = format!(
-            "TaskPulse v0.2.1 · Suite Pulse (MIT)\nEquipo: {}\nSistema: {}\nCPU: {} ({} hilos lógicos)\nRAM: {} / {}\nGPU: {}\nPrivilegios: {}\nApariencia: {} · {}",
+            "TaskPulse v{CURRENT_VERSION} · Suite Pulse (MIT)\nEquipo: {}\nSistema: {}\nCPU: {} ({} hilos lógicos)\nRAM: {} / {}\nGPU: {}\nPrivilegios: {}\nApariencia: {} · {}",
             self.snapshot.host_name,
             self.snapshot.os_name,
             self.snapshot.cpu_brand,
@@ -2567,10 +2723,18 @@ impl MonitorView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let maximized = window.is_maximized();
+        let show_search = matches!(
+            self.active_tab,
+            MonitorTab::Processes
+                | MonitorTab::Services
+                | MonitorTab::Startup
+                | MonitorTab::Connections
+        );
 
         h_flex()
             .w_full()
-            .h(px(42.))
+            .h(px(38.))
+            .flex_shrink_0()
             .pl_3p5()
             .pr_1()
             .items_center()
@@ -2612,12 +2776,14 @@ impl MonitorView {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             )
-            .child(
-                div()
-                    .w(px(360.))
-                    .flex_shrink_0()
-                    .child(Input::new(&self.global_search_input)),
-            )
+            .when(show_search, |bar| {
+                bar.child(
+                    div()
+                        .w(px(320.))
+                        .flex_shrink_0()
+                        .child(Input::new(&self.global_search_input)),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -2630,10 +2796,49 @@ impl MonitorView {
                     .items_center()
                     .gap_1()
                     .flex_shrink_0()
+                    .when(self.settings.notify_updates, |row| {
+                        if let UpdateUiState::Available(ref info) = self.update_state {
+                            row.child(
+                                h_flex()
+                                    .id("tb-update-pill")
+                                    .h(px(24.))
+                                    .px_2p5()
+                                    .mr_1()
+                                    .rounded_full()
+                                    .bg(p.accent.alpha(0.14))
+                                    .border_1()
+                                    .border_color(p.accent.alpha(0.38))
+                                    .hover(move |s| s.bg(p.accent.alpha(0.22)))
+                                    .cursor_pointer()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_tab(MonitorTab::Settings, cx);
+                                        this.settings_section = SettingsSection::Updates;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Download)
+                                            .size(px(12.))
+                                            .text_color(p.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.accent)
+                                            .child(format!("v{} disponible", info.version)),
+                                    ),
+                            )
+                        } else {
+                            row
+                        }
+                    })
                     .child(
                         Button::new("tb-theme")
                             .xsmall()
                             .ghost()
+                            .cursor_pointer()
                             .icon(Icon::new(if self.is_dark {
                                 IconName::Sun
                             } else {
@@ -2647,8 +2852,8 @@ impl MonitorView {
                         Button::new("tb-backdrop")
                             .xsmall()
                             .ghost()
+                            .cursor_pointer()
                             .icon(Icon::new(IconName::Layers))
-                            .label(self.backdrop_mode.label())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cycle_backdrop(window, cx);
                             })),
@@ -2656,7 +2861,7 @@ impl MonitorView {
                     .child(
                         div()
                             .w(px(1.))
-                            .h(px(16.))
+                            .h(px(14.))
                             .mx_1()
                             .bg(p.border_subtle),
                     )
@@ -2667,8 +2872,8 @@ impl MonitorView {
                             .child(
                                 div()
                                     .id("cap-min")
-                                    .w(px(40.))
-                                    .h(px(32.))
+                                    .w(px(42.))
+                                    .h(px(34.))
                                     .rounded(px(6.))
                                     .window_control_area(WindowControlArea::Min)
                                     .hover(move |s| s.bg(p.surface_hover))
@@ -2686,8 +2891,8 @@ impl MonitorView {
                             .child(
                                 div()
                                     .id("cap-max")
-                                    .w(px(40.))
-                                    .h(px(32.))
+                                    .w(px(42.))
+                                    .h(px(34.))
                                     .rounded(px(6.))
                                     .window_control_area(WindowControlArea::Max)
                                     .hover(move |s| s.bg(p.surface_hover))
@@ -2709,8 +2914,8 @@ impl MonitorView {
                             .child(
                                 div()
                                     .id("cap-close")
-                                    .w(px(40.))
-                                    .h(px(32.))
+                                    .w(px(42.))
+                                    .h(px(34.))
                                     .rounded(px(6.))
                                     .window_control_area(WindowControlArea::Close)
                                     .hover(move |s| s.bg(p.danger.alpha(0.85)))
@@ -2739,35 +2944,34 @@ impl MonitorView {
         h_flex()
             .w_full()
             .h(px(38.))
+            .flex_shrink_0()
             .px_3p5()
             .bg(p.shell_bg)
-            .border_b_1()
-            .border_color(p.border_subtle.alpha(0.6))
             .items_center()
             .justify_between()
             .child(
                 h_flex()
                     .h_full()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .children(MonitorTab::all().into_iter().map(|tab| {
                         let active = self.active_tab == tab;
-                        div()
+                        v_flex()
                             .id(("top-tab", tab as usize))
-                            .relative()
                             .h_full()
                             .px_2p5()
-                            .flex()
+                            .justify_center()
                             .items_center()
+                            .relative()
                             .cursor_pointer()
-                            .rounded_t(px(6.))
-                            .hover(move |s| s.bg(p.surface.alpha(0.55)))
+                            .rounded(px(6.))
+                            .hover(move |s| s.bg(p.nav_active_bg))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_tab(tab, cx);
                             }))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(13.))
                                     .font_weight(if active {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -2784,10 +2988,9 @@ impl MonitorView {
                                 el.child(
                                     div()
                                         .absolute()
-                                        .bottom_0()
-                                        .left_2()
-                                        .right_2()
-                                        .h(px(2.))
+                                        .bottom(px(3.))
+                                        .w(px(18.))
+                                        .h(px(2.5))
                                         .rounded_full()
                                         .bg(p.accent),
                                 )
@@ -2797,7 +3000,7 @@ impl MonitorView {
             .child(self.render_tab_quick_actions(p, cx))
     }
 
-    fn render_tab_quick_actions(&self, p: UiPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tab_quick_actions(&self, _p: UiPalette, cx: &mut Context<Self>) -> AnyElement {
         match self.active_tab {
             MonitorTab::Processes => h_flex()
                 .items_center()
@@ -2911,76 +3114,190 @@ impl MonitorView {
                     this.refresh_connections(cx);
                 }))
                 .into_any_element(),
-            _ => div().text_xs().text_color(p.text_muted).child(self.snapshot.host_name.clone()).into_any_element(),
+            MonitorTab::Settings => div().into_any_element(),
+            _ => Button::new("qa-go-settings")
+                .xsmall()
+                .ghost()
+                .cursor_pointer()
+                .icon(Icon::new(IconName::Settings))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_tab(MonitorTab::Settings, cx);
+                }))
+                .into_any_element(),
         }
     }
 
     fn render_status_bar(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let perf = &self.snapshot.perf;
         let threads = if perf.thread_count > 0 {
-            perf.thread_count.to_string()
+            format_thousands(perf.thread_count as u64)
         } else {
             "—".to_string()
         };
         let handles = if perf.handle_count > 0 {
-            perf.handle_count.to_string()
+            format_thousands(perf.handle_count as u64)
         } else {
             "—".to_string()
+        };
+        let interval_label = match self.settings.sample_interval_ms {
+            0..=550 => "0,5 s",
+            551..=1200 => "1 s",
+            1201..=2500 => "2 s",
+            _ => "5 s",
+        };
+        let status_item = |label: &'static str, val: String| {
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(div().text_color(p.text_muted).child(label))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child(val),
+                )
         };
 
         h_flex()
             .w_full()
-            .h(px(26.))
+            .h(px(30.))
+            .flex_shrink_0()
             .px_3p5()
             .bg(p.shell_bg)
             .border_t_1()
-            .border_color(p.border_subtle)
+            .border_color(p.border_subtle.alpha(0.5))
             .items_center()
             .justify_between()
-            .text_xs()
+            .text_size(px(11.5))
             .font_features(tabular_nums())
             .child(
                 h_flex()
                     .items_center()
                     .gap_4()
-                    .text_color(p.text_muted)
-                    .child("TaskPulse v0.2.1 · Suite Pulse · MIT")
-                    .child(format!("Subprocesos {threads}"))
-                    .child(format!("Identificadores {handles}"))
-                    .child(format!("En caché {}", format_bytes(perf.system_cache_bytes)))
-                    .child(format!("Bloque paginado {}", format_bytes(perf.kernel_paged_bytes)))
-                    .child(format!("Tiempo activo {}", format_uptime(self.snapshot.uptime_secs))),
+                    .child(
+                        div()
+                            .text_color(p.text_muted)
+                            .child(format!("v{CURRENT_VERSION}")),
+                    )
+                    .child(status_item("Subprocesos", threads))
+                    .child(status_item("Identificadores", handles))
+                    .child(status_item("En caché", format_bytes(perf.system_cache_bytes)))
+                    .child(status_item(
+                        "Bloque paginado",
+                        format_bytes(perf.kernel_paged_bytes),
+                    ))
+                    .child(status_item(
+                        "Tiempo activo",
+                        format_uptime(self.snapshot.uptime_secs),
+                    )),
             )
             .child(
                 h_flex()
-                    .id("sb-live-pill")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .hover(move |s| s.bg(p.surface_hover))
-                    .cursor_pointer()
                     .items_center()
                     .gap_1p5()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_pause(cx);
-                    }))
                     .child(
-                        div()
-                            .size(px(6.))
+                        h_flex()
+                            .id("sb-interval-pill")
+                            .h(px(22.))
+                            .px_2p5()
                             .rounded_full()
-                            .bg(if self.paused { p.warning } else { p.accent }),
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.card_border)
+                            .hover(move |s| s.bg(p.surface_hover))
+                            .cursor_pointer()
+                            .items_center()
+                            .gap_1p5()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = match this.settings.sample_interval_ms {
+                                    0..=550 => 1000,
+                                    551..=1200 => 2000,
+                                    1201..=2500 => 5000,
+                                    _ => 500,
+                                };
+                                this.update_setting(cx, |st| st.sample_interval_ms = next);
+                            }))
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(if self.paused { p.warning } else { p.success }),
+                            )
+                            .child(
+                                div()
+                                    .text_color(p.text_secondary)
+                                    .child(if self.paused {
+                                        "En pausa".to_string()
+                                    } else {
+                                        format!("Actualiza cada {interval_label}")
+                                    }),
+                            ),
                     )
                     .child(
-                        div()
-                            .text_color(p.text_secondary)
-                            .child(if self.paused {
-                                "Actualizaciones en pausa"
+                        Button::new("sb-pause-btn")
+                            .xsmall()
+                            .ghost()
+                            .cursor_pointer()
+                            .icon(Icon::new(if self.paused {
+                                IconName::Play
                             } else {
-                                "Actualizando en vivo"
-                            }),
+                                IconName::Pause
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_pause(cx);
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .id("sb-admin-pill")
+                            .h(px(22.))
+                            .px_2()
+                            .rounded_full()
+                            .bg(if self.is_elevated {
+                                p.accent.alpha(0.12)
+                            } else {
+                                p.card_bg
+                            })
+                            .border_1()
+                            .border_color(if self.is_elevated {
+                                p.accent.alpha(0.35)
+                            } else {
+                                p.card_border
+                            })
+                            .when(!self.is_elevated, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Err(err) = relaunch_as_admin() {
+                                            this.settings_feedback = Some((false, err.to_string()));
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::Shield)
+                                    .size(px(11.))
+                                    .text_color(if self.is_elevated {
+                                        p.accent
+                                    } else {
+                                        p.text_muted
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_color(if self.is_elevated {
+                                        p.accent
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .child(if self.is_elevated {
+                                        "Administrador"
+                                    } else {
+                                        "Estándar"
+                                    }),
+                            ),
                     ),
             )
     }
@@ -3133,10 +3450,15 @@ impl Render for MonitorView {
 
         let p = self.palette();
         let viewport = window.viewport_size();
+        let is_split_rail_tab = matches!(
+            self.active_tab,
+            MonitorTab::Performance | MonitorTab::Components | MonitorTab::Settings
+        );
 
         v_flex()
             .relative()
             .size_full()
+            .font_family("Segoe UI Variable")
             .bg(p.shell_bg)
             .text_color(p.text_primary)
             .child(self.render_top_title_bar(window, p, cx))
@@ -3146,8 +3468,15 @@ impl Render for MonitorView {
                     .flex_1()
                     .w_full()
                     .min_h_0()
-                    .bg(p.canvas_bg)
                     .overflow_hidden()
+                    .when(!is_split_rail_tab, |el| {
+                        el.mx_2()
+                            .mb_1p5()
+                            .rounded(px(10.))
+                            .bg(p.layer_bg)
+                            .border_1()
+                            .border_color(p.card_border)
+                    })
                     .child(match self.active_tab {
                         MonitorTab::Processes => {
                             self.render_processes(p, cx).into_any_element()

@@ -1,13 +1,13 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use monitor_core::{reveal_in_explorer, settings_path};
+use monitor_core::{CURRENT_VERSION, reveal_in_explorer, settings_path};
 
 use crate::palette::{UiPalette, card_shadow};
-use crate::{MonitorTab, MonitorView};
+use crate::{MonitorTab, MonitorView, UpdateUiState};
 
 const APP_CENTER_URL: &str = "https://patoma89.github.io/";
 const GITHUB_PROFILE_URL: &str = "https://github.com/Patoma89";
@@ -118,7 +118,7 @@ impl MonitorView {
                                                     .bg(p.surface_elevated)
                                                     .text_xs()
                                                     .text_color(p.text_secondary)
-                                                    .child("0.2.1 · Estable · Suite Pulse"),
+                                                    .child(format!("{CURRENT_VERSION} · Estable · Suite Pulse")),
                                             ),
                                     )
                                     .child(
@@ -146,10 +146,48 @@ impl MonitorView {
                         h_flex()
                             .flex_shrink_0()
                             .gap_2()
+                            .child(match &self.update_state {
+                                UpdateUiState::Available(info) => {
+                                    let info_dl = info.clone();
+                                    Button::new("ab-upd-install")
+                                        .small()
+                                        .primary()
+                                        .cursor_pointer()
+                                        .icon(Icon::new(IconName::Download))
+                                        .label(format!("Actualizar a v{}", info.version))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trigger_install_update(info_dl.clone(), cx);
+                                        }))
+                                        .into_any_element()
+                                }
+                                UpdateUiState::Checking => Button::new("ab-upd-checking")
+                                    .small()
+                                    .secondary()
+                                    .disabled(true)
+                                    .label("Buscando...")
+                                    .into_any_element(),
+                                UpdateUiState::Downloading { .. } => Button::new("ab-upd-dl")
+                                    .small()
+                                    .secondary()
+                                    .disabled(true)
+                                    .label("Descargando...")
+                                    .into_any_element(),
+                                _ => Button::new("ab-upd-check")
+                                    .small()
+                                    .secondary()
+                                    .cursor_pointer()
+                                    .icon(Icon::new(IconName::RefreshCw))
+                                    .label("Buscar actualizaciones")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_check_for_updates(true, cx);
+                                    }))
+                                    .into_any_element(),
+                            })
                             .child(
                                 Button::new("ab-whats-new")
                                     .small()
                                     .secondary()
+                                    .cursor_pointer()
                                     .label("Novedades")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_external_link(RELEASES_URL, cx);
@@ -159,6 +197,7 @@ impl MonitorView {
                                 Button::new("ab-exit")
                                     .small()
                                     .secondary()
+                                    .cursor_pointer()
                                     .label("Salir de TaskPulse")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.quit_app(cx);

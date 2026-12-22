@@ -14,7 +14,7 @@ use monitor_core::{ProcessEntry, ProcessPriority, SortColumn, SortOrder};
 
 use crate::charts::{mini_sparkline, normalize_rates_with_ceiling, smooth_area_chart};
 use crate::icon_cache::render_process_icon;
-use crate::palette::{UiPalette, card_shadow, tabular_nums, warm_cell_bg};
+use crate::palette::{UiPalette, card_shadow, split_value_unit, tabular_nums, warm_cell_bg};
 use crate::{MonitorView, PerfSection, ProcessContextMenu, ProcessRow};
 
 const COL_PID: Pixels = px(66.);
@@ -113,9 +113,9 @@ impl MonitorView {
                     // Edge-to-edge 5-pane live telemetry strip
                     h_flex()
                         .w_full()
-                        .h(px(92.))
+                        .h(px(88.))
                         .flex_shrink_0()
-                        .bg(p.surface.alpha(0.55))
+                        .bg(p.card_bg)
                         .border_b_1()
                         .border_color(p.border_subtle)
                         .child(self.edge_strip_pane(
@@ -428,7 +428,7 @@ impl MonitorView {
                                 .w(px(324.))
                                 .h_full()
                                 .flex_shrink_0()
-                                .bg(p.shell_bg.alpha(0.55))
+                                .bg(p.card_bg)
                                 .border_l_1()
                                 .border_color(p.border_subtle)
                                 .p_3()
@@ -525,15 +525,32 @@ impl MonitorView {
                     .child(
                         v_flex()
                             .gap_0p5()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
+                            .child({
+                                let (num_part, unit_part) = split_value_unit(&value);
+                                let num_owned = num_part.to_string();
+                                let unit_owned = unit_part.map(|u| u.to_string());
+                                h_flex()
+                                    .items_baseline()
+                                    .gap_1()
                                     .font_features(tabular_nums())
-                                    .text_color(p.text_primary)
-                                    .truncate()
-                                    .child(value),
-                            )
+                                    .child(
+                                        div()
+                                            .text_size(px(19.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .truncate()
+                                            .child(num_owned),
+                                    )
+                                    .when_some(unit_owned, |row, u| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_secondary)
+                                                .child(u),
+                                        )
+                                    })
+                            })
                             .child(
                                 div()
                                     .text_xs()
