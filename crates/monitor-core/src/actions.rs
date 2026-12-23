@@ -660,3 +660,337 @@ pub fn set_taskmgr_replaced(enabled: bool) -> Result<()> {
         anyhow::bail!("Solo disponible en Windows.");
     }
 }
+
+/// Windows power scheme preset exposed in the Glass Command Center.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PowerPlanPreset {
+    PowerSaver,
+    Balanced,
+    HighPerformance,
+    Custom,
+}
+
+impl PowerPlanPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "Ahorro",
+            Self::Balanced => "Equilibrado",
+            Self::HighPerformance => "Alto rendimiento",
+            Self::Custom => "Personalizado",
+        }
+    }
+}
+
+#[cfg(windows)]
+fn power_plan_guid(plan: PowerPlanPreset) -> Option<windows::core::GUID> {
+    use windows::core::GUID;
+    match plan {
+        PowerPlanPreset::PowerSaver => Some(GUID::from_values(
+            0xa1841308,
+            0x3541,
+            0x4fab,
+            [0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a],
+        )),
+        PowerPlanPreset::Balanced => Some(GUID::from_values(
+            0x381b4222,
+            0xf694,
+            0x41f0,
+            [0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e],
+        )),
+        PowerPlanPreset::HighPerformance => Some(GUID::from_values(
+            0x8c5e7fda,
+            0xe8bf,
+            0x4a96,
+            [0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c],
+        )),
+        PowerPlanPreset::Custom => None,
+    }
+}
+
+/// Returns the currently active Windows power scheme preset.
+pub fn get_active_power_plan() -> PowerPlanPreset {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::System::Power::PowerGetActiveScheme;
+        use windows::core::GUID;
+
+        unsafe {
+            let mut guid_ptr: *mut GUID = std::ptr::null_mut();
+            let err = PowerGetActiveScheme(None, &mut guid_ptr);
+            if err.0 != 0 || guid_ptr.is_null() {
+                return PowerPlanPreset::Custom;
+            }
+            let active = *guid_ptr;
+            let _ = LocalFree(Some(HLOCAL(guid_ptr.cast())));
+
+            if Some(active) == power_plan_guid(PowerPlanPreset::PowerSaver) {
+                PowerPlanPreset::PowerSaver
+            } else if Some(active) == power_plan_guid(PowerPlanPreset::Balanced) {
+                PowerPlanPreset::Balanced
+            } else if Some(active) == power_plan_guid(PowerPlanPreset::HighPerformance) {
+                PowerPlanPreset::HighPerformance
+            } else {
+                PowerPlanPreset::Custom
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        PowerPlanPreset::Custom
+    }
+}
+
+/// Switches the active Windows power scheme to a standard preset.
+pub fn set_active_power_plan(plan: PowerPlanPreset) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Power::PowerSetActiveScheme;
+
+        let guid = power_plan_guid(plan)
+            .ok_or_else(|| anyhow::anyhow!("Selecciona un plan de energía estándar."))?;
+        let err = unsafe { PowerSetActiveScheme(None, Some(&guid)) };
+        if err.0 == 0 {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "No se pudo activar el plan {} (código {}).",
+                plan.label(),
+                err.0
+            )
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = plan;
+        anyhow::bail!("Solo disponible en Windows.");
+    }
+}
+
+/// Trims working sets of accessible processes and returns `(trimmed_count, reclaimed_bytes)`.
+pub fn trim_process_working_sets() -> Result<(usize, u64)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::ProcessStatus::{K32EmptyWorkingSet, K32EnumProcesses};
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+        };
+
+        let avail_phys = || -> u64 {
+            let mut status = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                if GlobalMemoryStatusEx(&mut status).is_ok() {
+                    status.ullAvailPhys
+                } else {
+                    0
+                }
+            }
+        };
+
+        let before = avail_phys();
+        let mut pids = vec![0u32; 4096];
+        let mut bytes_returned = 0u32;
+        unsafe {
+            let ok = K32EnumProcesses(
+                pids.as_mut_ptr(),
+                (pids.len() * std::mem::size_of::<u32>()) as u32,
+                &mut bytes_returned,
+            );
+            if !ok.as_bool() {
+                anyhow::bail!("No se pudo enumerar procesos para liberar memoria.");
+            }
+        }
+        let count = (bytes_returned as usize / std::mem::size_of::<u32>()).min(pids.len());
+        let mut trimmed = 0usize;
+
+        for &pid in &pids[..count] {
+            if pid == 0 || pid == 4 {
+                continue;
+            }
+            unsafe {
+                if let Ok(handle) = OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                ) {
+                    if K32EmptyWorkingSet(handle).as_bool() {
+                        trimmed += 1;
+                    }
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+
+        let after = avail_phys();
+        let reclaimed = after.saturating_sub(before);
+        Ok((trimmed, reclaimed))
+    }
+
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("Solo disponible en Windows.");
+    }
+}
+
+/// Reads `(process_affinity_mask, system_affinity_mask)` for a given PID.
+pub fn get_process_affinity(pid: u32) -> Result<(usize, usize)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetProcessAffinityMask, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                .with_context(|| format!("No se pudo consultar afinidad del PID {pid}."))?;
+            let mut proc_mask = 0usize;
+            let mut sys_mask = 0usize;
+            let res = GetProcessAffinityMask(handle, &mut proc_mask, &mut sys_mask)
+                .with_context(|| format!("GetProcessAffinityMask falló para PID {pid}."));
+            let _ = CloseHandle(handle);
+            res?;
+            Ok((proc_mask, sys_mask))
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        anyhow::bail!("Solo disponible en Windows.");
+    }
+}
+
+/// Updates the CPU affinity bitmask for a given PID.
+pub fn set_process_affinity(pid: u32, mask: usize) -> Result<()> {
+    if pid == 0 || pid == 4 {
+        anyhow::bail!("No se puede cambiar la afinidad de un proceso crítico (PID {pid}).");
+    }
+    if mask == 0 {
+        anyhow::bail!("Debes dejar al menos un núcleo de CPU habilitado.");
+    }
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_INFORMATION, SetProcessAffinityMask,
+        };
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_SET_INFORMATION, false, pid)
+                .with_context(|| format!("Sin permisos para cambiar afinidad del PID {pid}."))?;
+            let res = SetProcessAffinityMask(handle, mask)
+                .with_context(|| format!("Windows rechazó aplicar la afinidad al PID {pid}."));
+            let _ = CloseHandle(handle);
+            res?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, mask);
+        anyhow::bail!("Solo disponible en Windows.");
+    }
+}
+
+/// Exports a diagnostics report (`JSON` or `CSV`) into `%LOCALAPPDATA%\RustyTasks\reports\`.
+pub fn export_diagnostics_report(
+    snapshot: &crate::SystemSnapshot,
+    as_csv: bool,
+) -> Result<std::path::PathBuf> {
+    let base_dir = crate::settings::settings_path()
+        .parent()
+        .map(|p| p.join("reports"))
+        .unwrap_or_else(|| std::path::PathBuf::from("reports"));
+    std::fs::create_dir_all(&base_dir)
+        .with_context(|| format!("No se pudo crear {}", base_dir.display()))?;
+
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ext = if as_csv { "csv" } else { "json" };
+    let path = base_dir.join(format!("taskpulse-diagnostics-{epoch}.{ext}"));
+
+    let payload = if as_csv {
+        let mut csv = String::from(
+            "pid,parent_pid,name,cpu_percent,memory_bytes,disk_read_bytes,disk_write_bytes,status,run_time_secs,exe_path\n",
+        );
+        for proc_entry in &snapshot.processes {
+            let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+            csv.push_str(&format!(
+                "{},{},{},{:.2},{},{},{},{},{},{}\n",
+                proc_entry.pid,
+                proc_entry
+                    .parent_pid
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                esc(&proc_entry.name),
+                proc_entry.cpu_percent,
+                proc_entry.memory_bytes,
+                proc_entry.disk_read_bytes,
+                proc_entry.disk_write_bytes,
+                esc(&proc_entry.status),
+                proc_entry.run_time_secs,
+                esc(proc_entry.exe_path.as_deref().unwrap_or("")),
+            ));
+        }
+        csv
+    } else {
+        serde_json::to_string_pretty(snapshot)
+            .context("No se pudo serializar el diagnóstico en JSON.")?
+    };
+
+    std::fs::write(&path, payload)
+        .with_context(|| format!("No se pudo escribir {}", path.display()))?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_process_affinity_is_nonzero() {
+        #[cfg(windows)]
+        {
+            let (proc_mask, sys_mask) =
+                get_process_affinity(std::process::id()).expect("affinity query should succeed");
+            assert_ne!(proc_mask, 0);
+            assert_ne!(sys_mask, 0);
+        }
+    }
+
+    #[test]
+    fn get_active_power_plan_runs_cleanly() {
+        let plan = get_active_power_plan();
+        assert!(!plan.label().is_empty());
+    }
+
+    #[test]
+    fn export_diagnostics_report_writes_json_and_csv() {
+        let mut mon = crate::SystemMonitor::new(10);
+        let snap = mon.sample();
+        let json_path = export_diagnostics_report(&snap, false).expect("json export");
+        let csv_path = export_diagnostics_report(&snap, true).expect("csv export");
+
+        let json_raw = std::fs::read_to_string(&json_path).expect("read json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_raw).expect("valid json");
+        assert!(parsed.get("processes").is_some());
+
+        let csv_raw = std::fs::read_to_string(&csv_path).expect("read csv");
+        assert!(csv_raw.starts_with("pid,parent_pid,name,"));
+
+        let _ = std::fs::remove_file(&json_path);
+        let _ = std::fs::remove_file(&csv_path);
+    }
+}

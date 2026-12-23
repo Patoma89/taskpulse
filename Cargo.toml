@@ -8,7 +8,7 @@ members = [
 default-members = ["apps/rustytasks"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 authors = ["RustyTasks Contributors"]
@@ -29,14 +29,18 @@ windows = { version = "0.62", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_UI_Shell",
+    "Win32_UI_Controls",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_Storage_FileSystem",
     "Win32_Graphics_Dxgi",
     "Win32_System_Services",
     "Win32_System_Registry",
     "Win32_System_ProcessStatus",
     "Win32_Security",
+    "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
@@ -50,3 +54,11 @@ windows = { version = "0.62", features = [
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.dev.package.monitor-core]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

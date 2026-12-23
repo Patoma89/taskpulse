@@ -19,6 +19,9 @@ pub struct ProcessDetails {
     pub handle_count: Option<u32>,
     pub kernel_time_secs: f64,
     pub user_time_secs: f64,
+    pub affinity_mask: Option<usize>,
+    pub system_affinity_mask: Option<usize>,
+    pub loaded_modules: Vec<String>,
 }
 
 /// Inspects rich process metadata using clean-room Win32 APIs.
@@ -60,6 +63,7 @@ pub fn inspect_process_details(
         details.thread_count = count_process_threads(pid);
         details.session_id = read_session_id(pid);
         populate_process_handle_details(pid, &mut details);
+        details.loaded_modules = read_loaded_modules(pid);
     }
 
     #[cfg(not(windows))]
@@ -70,8 +74,35 @@ pub fn inspect_process_details(
     details
 }
 
+/// Reads a friendly application display name (`FileDescription`, falling back to `ProductName`)
+/// from a Windows executable's PE version resource.
+pub fn read_exe_display_name(path: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let (desc, _company, product) = read_version_strings_inner(path);
+        let clean = |s: Option<String>| {
+            s.map(|v| v.trim().to_string()).filter(|v| {
+                !v.is_empty() && !v.to_ascii_uppercase().starts_with("TODO:")
+            })
+        };
+        clean(desc).or_else(|| clean(product))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[cfg(windows)]
 fn read_version_strings(path: &str) -> (Option<String>, Option<String>) {
+    let (desc, company, _product) = read_version_strings_inner(path);
+    (desc, company)
+}
+
+#[cfg(windows)]
+fn read_version_strings_inner(path: &str) -> (Option<String>, Option<String>, Option<String>) {
     use std::ffi::c_void;
     use windows::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -82,12 +113,12 @@ fn read_version_strings(path: &str) -> (Option<String>, Option<String>) {
     unsafe {
         let size = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), None);
         if size == 0 {
-            return (None, None);
+            return (None, None, None);
         }
         let mut buf = vec![0u8; size as usize];
         if GetFileVersionInfoW(PCWSTR(wide.as_ptr()), None, size, buf.as_mut_ptr().cast()).is_err()
         {
-            return (None, None);
+            return (None, None, None);
         }
 
         let mut lang_cp: Option<(u16, u16)> = None;
@@ -111,7 +142,7 @@ fn read_version_strings(path: &str) -> (Option<String>, Option<String>) {
             lang_cp = Some((pair[0], pair[1]));
         }
 
-        let mut candidates = Vec::with_capacity(2);
+        let mut candidates = Vec::with_capacity(4);
         if let Some((lang, cp)) = lang_cp {
             candidates.push((lang, cp));
         }
@@ -147,7 +178,11 @@ fn read_version_strings(path: &str) -> (Option<String>, Option<String>) {
             None
         };
 
-        (query_field("FileDescription"), query_field("CompanyName"))
+        (
+            query_field("FileDescription"),
+            query_field("CompanyName"),
+            query_field("ProductName"),
+        )
     }
 }
 
@@ -228,6 +263,19 @@ fn populate_process_handle_details(pid: u32, details: &mut ProcessDetails) {
             details.handle_count = Some(handles);
         }
 
+        let mut proc_mask = 0usize;
+        let mut sys_mask = 0usize;
+        if windows::Win32::System::Threading::GetProcessAffinityMask(
+            handle,
+            &mut proc_mask,
+            &mut sys_mask,
+        )
+        .is_ok()
+        {
+            details.affinity_mask = Some(proc_mask);
+            details.system_affinity_mask = Some(sys_mask);
+        }
+
         let mut creation = FILETIME::default();
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
@@ -274,6 +322,57 @@ fn populate_process_handle_details(pid: u32, details: &mut ProcessDetails) {
         }
 
         let _ = CloseHandle(handle);
+    }
+}
+
+#[cfg(windows)]
+fn read_loaded_modules(pid: u32) -> Vec<String> {
+    use windows::Win32::Foundation::{CloseHandle, HMODULE};
+    use windows::Win32::System::ProcessStatus::{
+        K32EnumProcessModulesEx, K32GetModuleBaseNameW, LIST_MODULES_ALL,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    };
+
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
+        else {
+            return Vec::new();
+        };
+
+        let mut modules = vec![HMODULE::default(); 256];
+        let mut needed = 0u32;
+        let ok = K32EnumProcessModulesEx(
+            handle,
+            modules.as_mut_ptr(),
+            (modules.len() * std::mem::size_of::<HMODULE>()) as u32,
+            &mut needed,
+            LIST_MODULES_ALL.0,
+        );
+        if !ok.as_bool() {
+            let _ = CloseHandle(handle);
+            return Vec::new();
+        }
+
+        let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(modules.len());
+        let mut names = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut buf = [0u16; 260];
+        for &hmod in &modules[..count] {
+            let len = K32GetModuleBaseNameW(handle, Some(hmod), &mut buf);
+            if len > 0 {
+                let name = String::from_utf16_lossy(&buf[..len as usize]);
+                let key = name.to_ascii_lowercase();
+                if seen.insert(key) {
+                    names.push(name);
+                }
+            }
+        }
+        let _ = CloseHandle(handle);
+        names.sort_by_key(|n| n.to_ascii_lowercase());
+        names.truncate(40);
+        names
     }
 }
 

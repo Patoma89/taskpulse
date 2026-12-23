@@ -250,7 +250,7 @@ impl MonitorView {
             ))
             .child(comp_card(
                 IconName::X,
-                "Mantener en la bandeja al cerrar",
+                "Seguir en segundo plano al cerrar la ventana",
                 "Al cerrar la ventana principal conserva la sesión de monitoreo e historial en segundo plano.",
                 p,
                 render_toggle_switch(
@@ -319,6 +319,8 @@ impl MonitorView {
                         this.update_setting(cx, |st| {
                             st.desktop_widget_enabled = !st.desktop_widget_enabled
                         });
+                        this.sync_tray_metrics(cx);
+                        this.sync_desktop_hud_window(cx);
                     }),
                 ),
             ))
@@ -336,6 +338,7 @@ impl MonitorView {
                         this.update_setting(cx, |st| {
                             st.desktop_widget_always_on_top = !st.desktop_widget_always_on_top
                         });
+                        this.sync_desktop_hud_window(cx);
                     }),
                 ),
             ))
@@ -424,6 +427,8 @@ impl MonitorView {
                         this.update_setting(cx, |st| {
                             st.taskbar_monitor_enabled = !st.taskbar_monitor_enabled
                         });
+                        this.sync_tray_metrics(cx);
+                        this.sync_taskbar_bar_window(cx);
                     }),
                 ),
             ))
@@ -439,6 +444,7 @@ impl MonitorView {
                         ("compact", "Compacto"),
                         ("detailed", "Detallado"),
                         ("bars", "Solo barras"),
+                        ("curves_2row", "Curvas en dos filas"),
                     ],
                     p,
                     cx,

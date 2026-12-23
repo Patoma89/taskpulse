@@ -1117,3 +1117,77 @@ pub fn smooth_dual_area_chart(
     )
     .size_full()
 }
+
+/// Renders a crisp 270° GPU-accelerated radial telemetry gauge ring with soft glow
+/// and a live end-cap dot, ideal for Dashboard Glass Bento cards.
+pub fn radial_gauge_ring(
+    percent: f32,
+    color: Hsla,
+    track_color: Hsla,
+    stroke_width: f32,
+) -> impl IntoElement {
+    let pct = percent.clamp(0.0, 100.0) / 100.0;
+    canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window, _| {
+            let side = bounds.size.width.min(bounds.size.height);
+            if side <= px(8.) {
+                return;
+            }
+            let cx = bounds.origin.x + bounds.size.width * 0.5;
+            let cy = bounds.origin.y + bounds.size.height * 0.5;
+            let radius = (side * 0.5 - px(stroke_width * 0.5 + 3.0)).max(px(4.));
+
+            // 270-degree open-bottom arc: starts at 135 deg, sweeps clockwise 270 deg.
+            let start_deg = 135.0_f32;
+            let sweep_deg = 270.0_f32;
+            let segments = 48usize;
+
+            let arc_point = |frac: f32| -> Point<Pixels> {
+                let rad = (start_deg + sweep_deg * frac).to_radians();
+                point(cx + radius * rad.cos(), cy + radius * rad.sin())
+            };
+
+            let mut track = PathBuilder::stroke(px(stroke_width));
+            track.move_to(arc_point(0.0));
+            for i in 1..=segments {
+                track.line_to(arc_point(i as f32 / segments as f32));
+            }
+            if let Ok(path) = track.build() {
+                window.paint_path(path, track_color);
+            }
+
+            if pct > 0.005 {
+                let active_segs = ((segments as f32) * pct).ceil().max(2.0) as usize;
+                let mut halo = PathBuilder::stroke(px(stroke_width + 4.0));
+                let mut fg = PathBuilder::stroke(px(stroke_width));
+                let p0 = arc_point(0.0);
+                halo.move_to(p0);
+                fg.move_to(p0);
+                for i in 1..=active_segs {
+                    let frac = (i as f32 / active_segs as f32) * pct;
+                    let pt = arc_point(frac);
+                    halo.line_to(pt);
+                    fg.line_to(pt);
+                }
+                if let Ok(hpath) = halo.build() {
+                    window.paint_path(hpath, color.alpha(0.18));
+                }
+                if let Ok(fpath) = fg.build() {
+                    window.paint_path(fpath, color);
+                }
+
+                let tip = arc_point(pct);
+                let dot_r = px(stroke_width * 0.62);
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(tip.x - dot_r, tip.y - dot_r), size(dot_r * 2.0, dot_r * 2.0)),
+                        color,
+                    )
+                    .corner_radii(dot_r),
+                );
+            }
+        },
+    )
+    .size_full()
+}

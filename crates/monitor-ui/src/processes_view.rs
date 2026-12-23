@@ -10,27 +10,74 @@ use gpui_kit::*;
 use monitor_core::format::{
     format_bytes, format_percent, format_rate, format_rate_unit, format_uptime,
 };
-use monitor_core::{ProcessEntry, ProcessPriority, SortColumn, SortOrder};
+use monitor_core::{
+    ProcessEntry, ProcessKind, ProcessPriority, SignatureStatus, SortColumn, SortOrder,
+    close_window_hwnd, focus_window_hwnd, minimize_window_hwnd,
+};
 
 use crate::charts::{mini_sparkline, normalize_rates_with_ceiling, smooth_area_chart};
 use crate::icon_cache::render_process_icon;
 use crate::palette::{UiPalette, card_shadow, split_value_unit, tabular_nums, warm_cell_bg};
-use crate::{MonitorView, PerfSection, ProcessContextMenu, ProcessRow};
+use crate::{MonitorView, PerfSection, ProcessContextMenu, ProcessRow, ResizableCol};
 
-const COL_PID: Pixels = px(66.);
-const COL_CPU: Pixels = px(78.);
-const COL_MEM: Pixels = px(94.);
-const COL_READ: Pixels = px(86.);
-const COL_WRITE: Pixels = px(86.);
-const COL_STATUS: Pixels = px(108.);
+#[derive(Clone, Copy)]
+struct ProcessTableCols {
+    show_pid: bool,
+    show_disk: bool,
+    show_sig: bool,
+    show_status: bool,
+    w_pid: Pixels,
+    w_cpu: Pixels,
+    w_mem: Pixels,
+    w_read: Pixels,
+    w_write: Pixels,
+    w_sig: Pixels,
+    w_status: Pixels,
+}
 
 impl MonitorView {
-    pub(crate) fn render_processes(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_processes(
+        &self,
+        p: UiPalette,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let row_count = self.display_rows.len();
         let total_proc_count = self.filtered_processes.len();
+        let active_proc_count = self
+            .filtered_processes
+            .iter()
+            .filter(|pr| pr.cpu_percent >= 0.05 || pr.total_disk_bytes() > 0)
+            .count();
         let selected = self.selected_process().cloned();
         let snap = &self.snapshot;
         let phase = self.scroll_phase();
+
+        let sidebar_w = if self.sidebar_collapsed { 56.0 } else { 206.0 };
+        let content_w = (viewport_w - sidebar_w).max(240.0);
+        let show_right_panel =
+            selected.is_some() || (self.show_pc_panel && viewport_w >= 1120.0);
+        let right_panel_w = if show_right_panel {
+            if viewport_w < 980.0 { 268.0 } else { 324.0 }
+        } else {
+            0.0
+        };
+        let table_w = (content_w - right_panel_w - 28.0).max(200.0);
+        let cols = ProcessTableCols {
+            show_pid: table_w >= 450.0,
+            show_disk: table_w >= 720.0,
+            show_sig: self.settings.show_signature_col && table_w >= 660.0,
+            show_status: table_w >= 580.0,
+            w_pid: px(self.col_widths.proc_pid),
+            w_cpu: px(self.col_widths.proc_cpu),
+            w_mem: px(self.col_widths.proc_mem),
+            w_read: px(self.col_widths.proc_read),
+            w_write: px(self.col_widths.proc_write),
+            w_sig: px(self.col_widths.proc_sig),
+            w_status: px(self.col_widths.proc_status),
+        };
+        let is_distribution = self.process_view_mode == crate::ProcessViewMode::Distribution;
+        let wide_strip = content_w >= 680.0;
 
         let cpu_series: Vec<f32> = snap
             .history
@@ -104,8 +151,6 @@ impl MonitorView {
             .map(|pr| pr.disk_write_bytes)
             .fold(0u64, u64::saturating_add);
 
-        let show_right_panel = selected.is_some() || self.show_pc_panel;
-
         v_flex()
             .size_full()
             .when(self.settings.show_process_strip, |root| {
@@ -150,20 +195,22 @@ impl MonitorView {
                             p,
                             cx,
                         ))
-                        .child(self.edge_strip_pane(
-                            "strip-disk",
-                            "Disco",
-                            format_rate(disk_peak),
-                            format_rate(snap.total_disk_io_bytes_per_sec),
-                            format!("{} volumen(es)", snap.disks.len()),
-                            disk_series,
-                            p.disk,
-                            phase,
-                            PerfSection::Disks,
-                            true,
-                            p,
-                            cx,
-                        ))
+                        .when(wide_strip, |strip| {
+                            strip.child(self.edge_strip_pane(
+                                "strip-disk",
+                                "Disco",
+                                format_rate(disk_peak),
+                                format_rate(snap.total_disk_io_bytes_per_sec),
+                                format!("{} volumen(es)", snap.disks.len()),
+                                disk_series,
+                                p.disk,
+                                phase,
+                                PerfSection::Disks,
+                                true,
+                                p,
+                                cx,
+                            ))
+                        })
                         .child(self.edge_strip_pane(
                             "strip-net",
                             "Red",
@@ -187,25 +234,29 @@ impl MonitorView {
                             p.network,
                             phase,
                             PerfSection::Network,
-                            !snap.gpus.is_empty(),
+                            wide_strip && !snap.gpus.is_empty(),
                             p,
                             cx,
                         ))
-                        .when_some(snap.gpus.first(), |strip, gpu| {
-                            strip.child(self.edge_strip_pane(
-                                "strip-gpu",
-                                "GPU",
-                                "100%".to_string(),
-                                format_percent(gpu.vram_usage_percent()),
-                                gpu.name.clone(),
-                                gpu_series,
-                                p.gpu,
-                                phase,
-                                PerfSection::Gpu,
-                                false,
-                                p,
-                                cx,
-                            ))
+                        .when(wide_strip && !snap.gpus.is_empty(), |strip| {
+                            if let Some(gpu) = snap.gpus.first() {
+                                strip.child(self.edge_strip_pane(
+                                    "strip-gpu",
+                                    "GPU",
+                                    "100%".to_string(),
+                                    format_percent(gpu.vram_usage_percent()),
+                                    gpu.name.clone(),
+                                    gpu_series,
+                                    p.gpu,
+                                    phase,
+                                    PerfSection::Gpu,
+                                    false,
+                                    p,
+                                    cx,
+                                ))
+                            } else {
+                                strip
+                            }
                         }),
                 )
             })
@@ -248,184 +299,403 @@ impl MonitorView {
                             .min_w_0()
                             .overflow_hidden()
                             .child(
-                                // 2-line dense column header with live system totals
+                                // Dedicated slim horizontal summary bar above the table header
                                 h_flex()
                                     .w_full()
-                                    .h(px(44.))
-                                    .pl_3p5()
-                                    .pr_4()
-                                    .gap_2p5()
+                                    .h(px(30.))
+                                    .px_3p5()
                                     .flex_shrink_0()
-                                    .bg(p.surface.alpha(0.40))
+                                    .bg(p.card_bg)
                                     .border_b_1()
                                     .border_color(p.border_subtle)
                                     .items_center()
-                                    .child(self.two_line_sort_header(
-                                        "col-name",
-                                        format!("{total_proc_count} procesos"),
-                                        "Nombre",
-                                        SortColumn::Name,
-                                        true,
-                                        None,
-                                        false,
-                                        p,
-                                        cx,
-                                    ))
-                                    .child(self.two_line_sort_header(
-                                        "col-pid",
-                                        String::new(),
-                                        "PID",
-                                        SortColumn::Pid,
-                                        false,
-                                        Some(COL_PID),
-                                        true,
-                                        p,
-                                        cx,
-                                    ))
-                                    .child(self.two_line_sort_header(
-                                        "col-cpu",
-                                        format_percent(snap.cpu_total_percent),
-                                        "CPU",
-                                        SortColumn::Cpu,
-                                        false,
-                                        Some(COL_CPU),
-                                        true,
-                                        p,
-                                        cx,
-                                    ))
-                                    .child(self.two_line_sort_header(
-                                        "col-mem",
-                                        format_percent(snap.memory.usage_percent()),
-                                        "Memoria",
-                                        SortColumn::Memory,
-                                        false,
-                                        Some(COL_MEM),
-                                        true,
-                                        p,
-                                        cx,
-                                    ))
-                                    .child(self.two_line_sort_header(
-                                        "col-read",
-                                        format_bytes(total_read_bytes),
-                                        "Lectura",
-                                        SortColumn::Disk,
-                                        false,
-                                        Some(COL_READ),
-                                        true,
-                                        p,
-                                        cx,
-                                    ))
-                                    .child(self.two_line_sort_header(
-                                        "col-write",
-                                        format_bytes(total_write_bytes),
-                                        "Escritura",
-                                        SortColumn::Disk,
-                                        false,
-                                        Some(COL_WRITE),
-                                        true,
-                                        p,
-                                        cx,
-                                    ))
-                                    .child(self.two_line_sort_header(
-                                        "col-status",
-                                        String::new(),
-                                        "Estado",
-                                        SortColumn::Status,
-                                        false,
-                                        Some(COL_STATUS),
-                                        false,
-                                        p,
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .w_full()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .when(row_count == 0, |wrap| {
-                                        let has_filter =
-                                            !self.global_query.trim().is_empty() || self.active_only;
-                                        let cta = if has_filter {
-                                            Some(
-                                                Button::new("btn-clear-proc-filters")
-                                                    .small()
-                                                    .ghost()
-                                                    .cursor_pointer()
-                                                    .icon(Icon::new(IconName::X))
-                                                    .label("Limpiar filtros")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.active_only = false;
-                                                        this.global_query.clear();
-                                                        this.global_search_input.update(
-                                                            cx,
-                                                            |st, cx| st.set_value("", window, cx),
-                                                        );
-                                                        this.rebuild_all_filters();
-                                                        cx.notify();
-                                                    }))
-                                                    .into_any_element(),
+                                    .justify_between()
+                                    .gap_2()
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .font_features(tabular_nums())
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(1.))
+                                                    .rounded_full()
+                                                    .bg(p.surface_elevated)
+                                                    .border_1()
+                                                    .border_color(p.border_subtle)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(format!("{total_proc_count} procesos")),
                                             )
-                                        } else {
-                                            None
-                                        };
-                                        wrap.child(crate::palette::render_empty_state(
-                                            IconName::Search,
-                                            if has_filter {
-                                                "Sin procesos coincidentes"
-                                            } else {
-                                                "No hay procesos disponibles"
-                                            },
-                                            if has_filter {
-                                                "Ajusta el texto de búsqueda o desactiva \"Solo activos\" para volver a ver la lista."
-                                            } else {
-                                                "Espera un ciclo de muestreo para recibir la telemetría del sistema."
-                                            },
-                                            p,
-                                            cta,
-                                        ))
-                                    })
-                                    .when(row_count > 0, |wrap| {
-                                        wrap.child(
-                                            uniform_list(
-                                                "processes-list",
-                                                row_count,
-                                                cx.processor(
-                                                    |this, range: Range<usize>, _window, cx| {
-                                                        let p = this.palette();
-                                                        let total_mem = this
-                                                            .snapshot
-                                                            .memory
-                                                            .total_bytes
-                                                            .max(1)
-                                                            as f32;
-
-                                                        range
-                                                            .map(|idx| {
-                                                                this.render_process_row(
-                                                                    idx,
-                                                                    &this.display_rows[idx],
-                                                                    total_mem,
-                                                                    p,
-                                                                    cx,
-                                                                )
-                                                            })
-                                                            .collect()
-                                                    },
-                                                ),
+                                            .child(
+                                                div()
+                                                    .text_color(p.text_secondary)
+                                                    .child(format!("{active_proc_count} activos")),
                                             )
-                                            .track_scroll(&self.process_list_scroll)
-                                            .size_full(),
+                                            .when(
+                                                self.process_view_mode
+                                                    == crate::ProcessViewMode::Grouped,
+                                                |row| {
+                                                    row.child(
+                                                        div()
+                                                            .text_color(p.text_muted)
+                                                            .child(format!("· {row_count} grupos")),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                    .when(table_w >= 520.0, |bar| {
+                                        bar.child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_3()
+                                                .whitespace_nowrap()
+                                                .text_xs()
+                                                .font_features(tabular_nums())
+                                                .text_color(p.text_muted)
+                                                .child(format!(
+                                                    "CPU {}",
+                                                    format_percent(snap.cpu_total_percent)
+                                                ))
+                                                .child(format!(
+                                                    "RAM {}",
+                                                    format_percent(snap.memory.usage_percent())
+                                                )),
                                         )
-                                        .child(Scrollbar::vertical(&self.process_list_scroll))
                                     }),
-                            ),
+                            )
+                            .when(is_distribution, |col| {
+                                col.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .child(self.render_process_distribution(p, cx)),
+                                )
+                            })
+                            .when(!is_distribution, |col| {
+                                col.child(
+                                    // 2-line dense column header with live system totals
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(44.))
+                                        .pl_3p5()
+                                        .pr_4()
+                                        .gap_2p5()
+                                        .flex_shrink_0()
+                                        .bg(p.surface.alpha(0.40))
+                                        .border_b_1()
+                                        .border_color(p.border_subtle)
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .child(self.two_line_sort_header(
+                                            "col-name",
+                                            String::new(),
+                                            "Nombre",
+                                            SortColumn::Name,
+                                            true,
+                                            None,
+                                            false,
+                                            p,
+                                            cx,
+                                        ))
+                                        .when(cols.show_pid, |h| {
+                                            h.child(
+                                                div()
+                                                    .relative()
+                                                    .w(cols.w_pid)
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .child(self.two_line_sort_header(
+                                                        "col-pid",
+                                                        String::new(),
+                                                        "PID",
+                                                        SortColumn::Pid,
+                                                        false,
+                                                        Some(cols.w_pid),
+                                                        true,
+                                                        p,
+                                                        cx,
+                                                    ))
+                                                    .child(self.render_col_resize_handle(
+                                                        "proc-rsz-pid",
+                                                        ResizableCol::ProcPid,
+                                                        true,
+                                                        p,
+                                                        cx,
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w(cols.w_cpu)
+                                                .h_full()
+                                                .flex_shrink_0()
+                                                .child(self.two_line_sort_header(
+                                                    "col-cpu",
+                                                    format_percent(snap.cpu_total_percent),
+                                                    "CPU",
+                                                    SortColumn::Cpu,
+                                                    false,
+                                                    Some(cols.w_cpu),
+                                                    true,
+                                                    p,
+                                                    cx,
+                                                ))
+                                                .child(self.render_col_resize_handle(
+                                                    "proc-rsz-cpu",
+                                                    ResizableCol::ProcCpu,
+                                                    true,
+                                                    p,
+                                                    cx,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w(cols.w_mem)
+                                                .h_full()
+                                                .flex_shrink_0()
+                                                .child(self.two_line_sort_header(
+                                                    "col-mem",
+                                                    format_percent(snap.memory.usage_percent()),
+                                                    "Memoria",
+                                                    SortColumn::Memory,
+                                                    false,
+                                                    Some(cols.w_mem),
+                                                    true,
+                                                    p,
+                                                    cx,
+                                                ))
+                                                .child(self.render_col_resize_handle(
+                                                    "proc-rsz-mem",
+                                                    ResizableCol::ProcMem,
+                                                    true,
+                                                    p,
+                                                    cx,
+                                                )),
+                                        )
+                                        .when(cols.show_disk, |h| {
+                                            h.child(
+                                                div()
+                                                    .relative()
+                                                    .w(cols.w_read)
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .child(self.two_line_sort_header(
+                                                        "col-read",
+                                                        format_bytes(total_read_bytes),
+                                                        "Lectura",
+                                                        SortColumn::DiskRead,
+                                                        false,
+                                                        Some(cols.w_read),
+                                                        true,
+                                                        p,
+                                                        cx,
+                                                    ))
+                                                    .child(self.render_col_resize_handle(
+                                                        "proc-rsz-read",
+                                                        ResizableCol::ProcRead,
+                                                        true,
+                                                        p,
+                                                        cx,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w(cols.w_write)
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .child(self.two_line_sort_header(
+                                                        "col-write",
+                                                        format_bytes(total_write_bytes),
+                                                        "Escritura",
+                                                        SortColumn::DiskWrite,
+                                                        false,
+                                                        Some(cols.w_write),
+                                                        true,
+                                                        p,
+                                                        cx,
+                                                    ))
+                                                    .child(self.render_col_resize_handle(
+                                                        "proc-rsz-write",
+                                                        ResizableCol::ProcWrite,
+                                                        true,
+                                                        p,
+                                                        cx,
+                                                    )),
+                                            )
+                                        })
+                                        .when(cols.show_sig, |h| {
+                                            h.child(
+                                                div()
+                                                    .relative()
+                                                    .w(cols.w_sig)
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .child(self.two_line_sort_header(
+                                                        "col-sig",
+                                                        String::new(),
+                                                        "Firma digital",
+                                                        SortColumn::Signature,
+                                                        false,
+                                                        Some(cols.w_sig),
+                                                        false,
+                                                        p,
+                                                        cx,
+                                                    ))
+                                                    .child(self.render_col_resize_handle(
+                                                        "proc-rsz-sig",
+                                                        ResizableCol::ProcSig,
+                                                        true,
+                                                        p,
+                                                        cx,
+                                                    )),
+                                            )
+                                        })
+                                        .when(cols.show_status, |h| {
+                                            h.child(
+                                                div()
+                                                    .relative()
+                                                    .w(cols.w_status)
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .child(self.two_line_sort_header(
+                                                        "col-status",
+                                                        String::new(),
+                                                        "Estado",
+                                                        SortColumn::Status,
+                                                        false,
+                                                        Some(cols.w_status),
+                                                        false,
+                                                        p,
+                                                        cx,
+                                                    ))
+                                                    .child(self.render_col_resize_handle(
+                                                        "proc-rsz-status",
+                                                        ResizableCol::ProcStatus,
+                                                        true,
+                                                        p,
+                                                        cx,
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("proc-table-hover-area")
+                                        .relative()
+                                        .w_full()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                            let was_hovered = this.process_table_hovered;
+                                            this.process_table_hovered = *hovered;
+                                            if was_hovered
+                                                && !*hovered
+                                                && this.settings.pause_sort_on_hover
+                                            {
+                                                this.rebuild_filtered_processes();
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .when(row_count == 0, |wrap| {
+                                            let has_filter = !self.global_query.trim().is_empty()
+                                                || self.active_only;
+                                            let cta = if has_filter {
+                                                Some(
+                                                    Button::new("btn-clear-proc-filters")
+                                                        .small()
+                                                        .ghost()
+                                                        .cursor_pointer()
+                                                        .icon(Icon::new(IconName::X))
+                                                        .label("Limpiar filtros")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.active_only = false;
+                                                                this.global_query.clear();
+                                                                this.global_search_input.update(
+                                                                    cx,
+                                                                    |st, cx| {
+                                                                        st.set_value("", window, cx)
+                                                                    },
+                                                                );
+                                                                this.rebuild_all_filters();
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .into_any_element(),
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            wrap.child(crate::palette::render_empty_state(
+                                                IconName::Search,
+                                                if has_filter {
+                                                    "Sin procesos coincidentes"
+                                                } else {
+                                                    "No hay procesos disponibles"
+                                                },
+                                                if has_filter {
+                                                    "Ajusta el texto de búsqueda o desactiva \"Solo activos\" para volver a ver la lista."
+                                                } else {
+                                                    "Espera un ciclo de muestreo para recibir la telemetría del sistema."
+                                                },
+                                                p,
+                                                cta,
+                                            ))
+                                        })
+                                        .when(row_count > 0, |wrap| {
+                                            wrap.child(
+                                                uniform_list(
+                                                    "processes-list",
+                                                    row_count,
+                                                    cx.processor(
+                                                        move |this,
+                                                              range: Range<usize>,
+                                                              _window,
+                                                              cx| {
+                                                            let p = this.palette();
+                                                            let total_mem = this
+                                                                .snapshot
+                                                                .memory
+                                                                .total_bytes
+                                                                .max(1)
+                                                                as f32;
+
+                                                            range
+                                                                .map(|idx| {
+                                                                    this.render_process_row(
+                                                                        idx,
+                                                                        &this.display_rows[idx],
+                                                                        total_mem,
+                                                                        cols,
+                                                                        p,
+                                                                        cx,
+                                                                    )
+                                                                })
+                                                                .collect()
+                                                        },
+                                                    ),
+                                                )
+                                                .track_scroll(&self.process_list_scroll)
+                                                .size_full(),
+                                            )
+                                            .child(Scrollbar::vertical(&self.process_list_scroll))
+                                        }),
+                                )
+                            }),
                     )
                     .when(show_right_panel, |split| {
                         split.child(
                             v_flex()
-                                .w(px(324.))
+                                .w(px(right_panel_w))
                                 .h_full()
                                 .flex_shrink_0()
                                 .bg(p.card_bg)
@@ -511,6 +781,7 @@ impl MonitorView {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_primary)
+                                            .whitespace_nowrap()
                                             .child(title),
                                     ),
                             )
@@ -519,6 +790,7 @@ impl MonitorView {
                                     .text_xs()
                                     .font_features(tabular_nums())
                                     .text_color(p.text_muted)
+                                    .whitespace_nowrap()
                                     .child(ceiling),
                             ),
                     )
@@ -568,6 +840,7 @@ impl MonitorView {
         row_idx: usize,
         row: &ProcessRow,
         total_mem: f32,
+        cols: ProcessTableCols,
         p: UiPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -585,6 +858,11 @@ impl MonitorView {
                 primary_pid,
                 status,
                 expanded,
+                any_32bit,
+                any_hung,
+                any_elevated_user,
+                sig_status,
+                kind,
             } => {
                 let is_selected = self.selected_pid == Some(*primary_pid);
                 let is_starred = self.starred_processes.contains(&name.to_ascii_lowercase());
@@ -603,6 +881,13 @@ impl MonitorView {
                 let expanded_val = *expanded;
                 let pid = *primary_pid;
                 let mem_pct = (*grp_mem as f32 / total_mem) * 100.0;
+                let show_shield = self.settings.badge_admin_shield
+                    && *any_elevated_user
+                    && *kind != ProcessKind::WindowsSystem;
+                let show_32bit = self.settings.badge_32bit && *any_32bit;
+                let show_hung = self.settings.badge_not_responding && *any_hung;
+                let show_sig_bad = self.settings.badge_signature
+                    && matches!(sig_status, SignatureStatus::Unsigned | SignatureStatus::Invalid);
 
                 let row_h = if self.settings.compact_density {
                     px(26.)
@@ -657,10 +942,11 @@ impl MonitorView {
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(140.))
                             .gap_1p5()
                             .items_center()
                             .overflow_hidden()
+                            .whitespace_nowrap()
                             .child(
                                 div()
                                     .id(("grp-chev", row_idx))
@@ -695,6 +981,27 @@ impl MonitorView {
                                     .text_color(p.text_primary)
                                     .child(name.clone()),
                             )
+                            .when(show_shield, |r| {
+                                r.child(
+                                    Icon::new(IconName::Shield)
+                                        .size(px(11.))
+                                        .text_color(p.warning),
+                                )
+                            })
+                            .when(show_32bit, |r| {
+                                r.child(inline_badge("32 bits", p.text_secondary, p.surface_elevated))
+                            })
+                            .when(show_hung, |r| {
+                                r.child(inline_badge("No responde", p.danger, p.danger.alpha(0.14)))
+                            })
+                            .when(show_sig_bad, |r| {
+                                let (lbl, fg) = if *sig_status == SignatureStatus::Invalid {
+                                    ("Firma no válida", p.danger)
+                                } else {
+                                    ("Sin firma", p.warning)
+                                };
+                                r.child(inline_badge(lbl, fg, fg.alpha(0.12)))
+                            })
                             .when(is_starred, |r| {
                                 r.child(
                                     Icon::new(IconName::Star)
@@ -714,9 +1021,9 @@ impl MonitorView {
                                     .child(format!("{count}")),
                             ),
                     )
-                    .child(pid_cell(None, p))
+                    .when(cols.show_pid, |r| r.child(pid_cell(cols.w_pid, None, p)))
                     .child(warm_metric_cell(
-                        COL_CPU,
+                        cols.w_cpu,
                         *total_cpu,
                         format_percent(*total_cpu),
                         self.settings.heat_highlighting_enabled,
@@ -725,7 +1032,7 @@ impl MonitorView {
                         p,
                     ))
                     .child(warm_metric_cell(
-                        COL_MEM,
+                        cols.w_mem,
                         (mem_pct * 3.0).clamp(0.0, 100.0),
                         format_bytes(*grp_mem),
                         self.settings.heat_highlighting_enabled,
@@ -733,18 +1040,346 @@ impl MonitorView {
                         self.settings.threshold_mem_crit as f32,
                         p,
                     ))
-                    .child(io_cell(COL_READ, *total_read, p))
-                    .child(io_cell(COL_WRITE, *total_write, p))
-                    .child(status_cell(status, p))
+                    .when(cols.show_disk, |r| {
+                        r.child(io_cell(cols.w_read, *total_read, p))
+                            .child(io_cell(cols.w_write, *total_write, p))
+                    })
+                    .when(cols.show_sig, |r| r.child(sig_cell(cols.w_sig, *sig_status, p)))
+                    .when(cols.show_status, |r| r.child(status_cell(cols.w_status, status, p)))
                     .into_any_element()
             }
             ProcessRow::SingleProcess(proc_entry) => {
-                self.render_leaf_process_row(proc_entry, false, total_mem, p, cx)
+                self.render_leaf_process_row(proc_entry, false, total_mem, cols, p, cx)
             }
             ProcessRow::GroupChild { proc_entry, .. } => {
-                self.render_leaf_process_row(proc_entry, true, total_mem, p, cx)
+                self.render_leaf_process_row(proc_entry, true, total_mem, cols, p, cx)
             }
+            ProcessRow::WindowRow { window, parent_pid } => {
+                let hwnd = window.hwnd;
+                let ppid = *parent_pid;
+                let is_hung = window.is_hung;
+                let title = window.title.clone();
+                let row_h = if self.settings.compact_density {
+                    px(24.)
+                } else {
+                    px(27.)
+                };
+                h_flex()
+                    .id(("win-row", hwnd))
+                    .w_full()
+                    .h(row_h)
+                    .pl_3p5()
+                    .pr_4()
+                    .gap_2()
+                    .bg(p.shell_bg.alpha(0.28))
+                    .hover(move |s| s.bg(p.surface_hover))
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_process(ppid, cx);
+                        focus_window_hwnd(hwnd);
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(140.))
+                            .pl_8()
+                            .gap_1p5()
+                            .items_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(
+                                Icon::new(IconName::AppWindow)
+                                    .size(px(12.))
+                                    .text_color(p.accent),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .child(title),
+                            )
+                            .when(is_hung && self.settings.badge_not_responding, |r| {
+                                r.child(inline_badge(
+                                    "No responde",
+                                    p.danger,
+                                    p.danger.alpha(0.14),
+                                ))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .child(
+                                Button::new(("win-focus", hwnd))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::ExternalLink))
+                                    .on_click(cx.listener(move |_, _, _, _| {
+                                        focus_window_hwnd(hwnd);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("win-min", hwnd))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::Minus))
+                                    .on_click(cx.listener(move |_, _, _, _| {
+                                        minimize_window_hwnd(hwnd);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("win-close", hwnd))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::X).text_color(p.danger))
+                                    .on_click(cx.listener(move |_, _, _, _| {
+                                        close_window_hwnd(hwnd);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ProcessRow::TreeNode {
+                proc_entry,
+                depth,
+                has_children,
+                expanded,
+            } => self.render_tree_process_row(
+                proc_entry,
+                *depth,
+                *has_children,
+                *expanded,
+                total_mem,
+                cols,
+                p,
+                cx,
+            ),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_tree_process_row(
+        &self,
+        proc_item: &ProcessEntry,
+        depth: usize,
+        has_children: bool,
+        expanded: bool,
+        total_mem: f32,
+        cols: ProcessTableCols,
+        p: UiPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pid = proc_item.pid;
+        let is_selected = self.selected_pid == Some(pid);
+        let is_suspended = self.suspended_pids.contains(&pid);
+        let is_efficiency = self.efficiency_pids.contains(&pid);
+        let icon = self.icon_cache.get(proc_item.exe_path.as_deref());
+        let mem_pct = (proc_item.memory_bytes as f32 / total_mem) * 100.0;
+        let name_for_menu = proc_item.name.clone();
+        let exe_for_menu = proc_item.exe_path.clone();
+        let status_display = if is_suspended {
+            "Suspendido"
+        } else if is_efficiency {
+            "Eficiencia"
+        } else {
+            proc_item.status.as_str()
+        };
+        let row_h = if self.settings.compact_density {
+            px(26.)
+        } else {
+            px(30.)
+        };
+        let indent_px = px(12. + (depth.min(6) as f32) * 16.);
+
+        h_flex()
+            .id(("tree-row", pid))
+            .relative()
+            .w_full()
+            .h(row_h)
+            .pl_2()
+            .pr_4()
+            .gap_2p5()
+            .bg(if is_selected {
+                p.surface_selected
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .hover(move |s| {
+                s.bg(if is_selected {
+                    p.surface_selected
+                } else {
+                    p.surface_hover
+                })
+            })
+            .items_center()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_process(pid, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.select_process(pid, cx);
+                    this.open_context_menu(
+                        ProcessContextMenu {
+                            position: ev.position,
+                            target_pid: pid,
+                            target_name: name_for_menu.clone(),
+                            exe_path: exe_for_menu.clone(),
+                            group_key: None,
+                            group_pids: vec![pid],
+                            group_expanded: false,
+                            show_priority_submenu: false,
+                            show_copy_submenu: false,
+                        },
+                        cx,
+                    );
+                }),
+            )
+            .when(is_selected, |el| el.child(selected_accent_bar(p.accent)))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(140.))
+                    .pl(indent_px)
+                    .gap_1p5()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(if has_children {
+                        div()
+                            .id(("tree-toggle", pid))
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .hover(move |s| s.bg(p.surface_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_tree_node(pid, cx);
+                            }))
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(px(11.))
+                                .text_color(p.text_muted),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(16.))
+                            .h(px(16.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(depth > 0, |el| {
+                                el.child(
+                                    div()
+                                        .size(px(3.))
+                                        .rounded_full()
+                                        .bg(p.border_strong),
+                                )
+                            })
+                            .into_any_element()
+                    })
+                    .child(render_process_icon(icon, &proc_item.name, 16.0, p))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(if depth == 0 {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if depth == 0 {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(proc_item.label().to_string()),
+                    )
+                    .when(
+                        self.settings.badge_admin_shield
+                            && proc_item.is_elevated_user
+                            && proc_item.kind != ProcessKind::WindowsSystem,
+                        |r| {
+                            r.child(
+                                Icon::new(IconName::Shield)
+                                    .size(px(11.))
+                                    .text_color(p.warning),
+                            )
+                        },
+                    )
+                    .when(self.settings.badge_32bit && proc_item.is_32bit, |r| {
+                        r.child(inline_badge(
+                            "32 bits",
+                            p.text_secondary,
+                            p.surface_elevated,
+                        ))
+                    })
+                    .when(
+                        self.settings.badge_not_responding && proc_item.is_not_responding,
+                        |r| r.child(inline_badge("No responde", p.danger, p.danger.alpha(0.14))),
+                    )
+                    .when(
+                        self.settings.badge_signature
+                            && matches!(
+                                proc_item.signature_status,
+                                SignatureStatus::Unsigned | SignatureStatus::Invalid
+                            ),
+                        |r| {
+                            let (lbl, fg) =
+                                if proc_item.signature_status == SignatureStatus::Invalid {
+                                    ("Firma no válida", p.danger)
+                                } else {
+                                    ("Sin firma", p.warning)
+                                };
+                            r.child(inline_badge(lbl, fg, fg.alpha(0.12)))
+                        },
+                    ),
+            )
+            .when(cols.show_pid, |r| r.child(pid_cell(cols.w_pid, Some(pid), p)))
+            .child(warm_metric_cell(
+                cols.w_cpu,
+                proc_item.cpu_percent,
+                format_percent(proc_item.cpu_percent),
+                self.settings.heat_highlighting_enabled,
+                self.settings.threshold_cpu_warn as f32,
+                self.settings.threshold_cpu_crit as f32,
+                p,
+            ))
+            .child(warm_metric_cell(
+                cols.w_mem,
+                (mem_pct * 3.0).clamp(0.0, 100.0),
+                format_bytes(proc_item.memory_bytes),
+                self.settings.heat_highlighting_enabled,
+                self.settings.threshold_mem_warn as f32,
+                self.settings.threshold_mem_crit as f32,
+                p,
+            ))
+            .when(cols.show_disk, |r| {
+                r.child(io_cell(cols.w_read, proc_item.disk_read_bytes, p))
+                    .child(io_cell(cols.w_write, proc_item.disk_write_bytes, p))
+            })
+            .when(cols.show_sig, |r| {
+                r.child(sig_cell(cols.w_sig, proc_item.signature_status, p))
+            })
+            .when(cols.show_status, |r| r.child(status_cell(cols.w_status, status_display, p)))
+            .into_any_element()
     }
 
     fn render_leaf_process_row(
@@ -752,6 +1387,7 @@ impl MonitorView {
         proc_item: &ProcessEntry,
         is_child: bool,
         total_mem: f32,
+        cols: ProcessTableCols,
         p: UiPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -834,10 +1470,11 @@ impl MonitorView {
             .child(
                 h_flex()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(140.))
                     .gap_2()
                     .items_center()
                     .overflow_hidden()
+                    .whitespace_nowrap()
                     .when(is_child, |name_col| {
                         name_col.pl_6().child(
                             div()
@@ -850,7 +1487,7 @@ impl MonitorView {
                     })
                     .child(render_process_icon(
                         icon,
-                        &proc_item.name,
+                        proc_item.label(),
                         if is_child { 15.0 } else { 17.0 },
                         p,
                     ))
@@ -858,6 +1495,7 @@ impl MonitorView {
                         div()
                             .min_w_0()
                             .truncate()
+                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(if is_child {
                                 FontWeight::NORMAL
@@ -869,7 +1507,56 @@ impl MonitorView {
                             } else {
                                 p.text_primary
                             })
-                            .child(proc_item.name.clone()),
+                            .child(proc_item.label().to_string()),
+                    )
+                    .when(is_child && proc_item.label() != proc_item.name, |r| {
+                        r.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(p.text_muted)
+                                .whitespace_nowrap()
+                                .child(proc_item.name.clone()),
+                        )
+                    })
+                    .when(
+                        self.settings.badge_admin_shield
+                            && proc_item.is_elevated_user
+                            && proc_item.kind != ProcessKind::WindowsSystem,
+                        |r| {
+                            r.child(
+                                Icon::new(IconName::Shield)
+                                    .size(px(11.))
+                                    .text_color(p.warning),
+                            )
+                        },
+                    )
+                    .when(self.settings.badge_32bit && proc_item.is_32bit, |r| {
+                        r.child(inline_badge(
+                            "32 bits",
+                            p.text_secondary,
+                            p.surface_elevated,
+                        ))
+                    })
+                    .when(
+                        self.settings.badge_not_responding && proc_item.is_not_responding,
+                        |r| r.child(inline_badge("No responde", p.danger, p.danger.alpha(0.14))),
+                    )
+                    .when(
+                        self.settings.badge_signature
+                            && matches!(
+                                proc_item.signature_status,
+                                SignatureStatus::Unsigned | SignatureStatus::Invalid
+                            ),
+                        |r| {
+                            let (lbl, fg) =
+                                if proc_item.signature_status == SignatureStatus::Invalid {
+                                    ("Firma no válida", p.danger)
+                                } else {
+                                    ("Sin firma", p.warning)
+                                };
+                            r.child(inline_badge(lbl, fg, fg.alpha(0.12)))
+                        },
                     )
                     .when(is_starred, |r| {
                         r.child(
@@ -879,9 +1566,9 @@ impl MonitorView {
                         )
                     }),
             )
-            .child(pid_cell(Some(pid), p))
+            .when(cols.show_pid, |r| r.child(pid_cell(cols.w_pid, Some(pid), p)))
             .child(warm_metric_cell(
-                COL_CPU,
+                cols.w_cpu,
                 proc_item.cpu_percent,
                 format_percent(proc_item.cpu_percent),
                 self.settings.heat_highlighting_enabled,
@@ -890,7 +1577,7 @@ impl MonitorView {
                 p,
             ))
             .child(warm_metric_cell(
-                COL_MEM,
+                cols.w_mem,
                 (mem_pct * 3.0).clamp(0.0, 100.0),
                 format_bytes(proc_item.memory_bytes),
                 self.settings.heat_highlighting_enabled,
@@ -898,9 +1585,14 @@ impl MonitorView {
                 self.settings.threshold_mem_crit as f32,
                 p,
             ))
-            .child(io_cell(COL_READ, proc_item.disk_read_bytes, p))
-            .child(io_cell(COL_WRITE, proc_item.disk_write_bytes, p))
-            .child(status_cell(status_display, p))
+            .when(cols.show_disk, |r| {
+                r.child(io_cell(cols.w_read, proc_item.disk_read_bytes, p))
+                    .child(io_cell(cols.w_write, proc_item.disk_write_bytes, p))
+            })
+            .when(cols.show_sig, |r| {
+                r.child(sig_cell(cols.w_sig, proc_item.signature_status, p))
+            })
+            .when(cols.show_status, |r| r.child(status_cell(cols.w_status, status_display, p)))
             .into_any_element()
     }
 
@@ -913,6 +1605,37 @@ impl MonitorView {
         v_flex()
             .size_full()
             .gap_2p5()
+            .when(!self.settings.dismissed_pc_hint, |col| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(7.))
+                        .bg(p.accent.alpha(0.10))
+                        .border_1()
+                        .border_color(p.accent.alpha(0.28))
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child("Consejo: usa Ctrl+K para buscar comandos o procesos al instante."),
+                        )
+                        .child(
+                            Button::new("btn-dismiss-pc-hint")
+                                .xsmall()
+                                .ghost()
+                                .icon(Icon::new(IconName::X))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.update_setting(cx, |st| st.dismissed_pc_hint = true);
+                                })),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .items_center()
@@ -1132,7 +1855,7 @@ impl MonitorView {
 
         let title = details
             .and_then(|d| d.file_description.clone())
-            .unwrap_or_else(|| proc_entry.name.clone());
+            .unwrap_or_else(|| proc_entry.label().to_string());
         let company = details.and_then(|d| d.company_name.clone());
         let has_exe = proc_entry.exe_path.is_some();
         let is_starred = self
@@ -1459,9 +2182,220 @@ impl MonitorView {
                         format_bytes(proc_entry.disk_write_bytes),
                         p,
                     ))
+                    .child(detail_row(
+                        "GPU",
+                        format_percent(proc_entry.gpu_percent),
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .pt_2()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Versión y firma"),
+                    )
+                    .child(detail_row(
+                        "Firma digital",
+                        proc_entry.signature_status.label().to_string(),
+                        p,
+                    ))
+                    .child(detail_row(
+                        "Firmante",
+                        proc_entry
+                            .signature_signer
+                            .clone()
+                            .unwrap_or_else(|| "—".to_string()),
+                        p,
+                    ))
                     .when_some(proc_entry.exe_path.clone(), |col, path| {
                         col.child(detail_row("Ejecutable", path, p))
-                    }),
+                    })
+                    .when_some(
+                        details.and_then(|d| d.affinity_mask.zip(d.system_affinity_mask)),
+                        |col, (proc_mask, sys_mask)| {
+                            let cores = self.snapshot.logical_cores.clamp(1, 32);
+                            col.child(
+                                v_flex()
+                                    .pt_2p5()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child("Afinidad de CPU"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("insp-aff-all")
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.accent)
+                                                    .hover(|s| s.underline())
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_pid_affinity(pid, sys_mask, cx);
+                                                    }))
+                                                    .child("Todos"),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .children((0..cores).filter(|c| (sys_mask & (1usize << c)) != 0).map(|c| {
+                                                let bit = 1usize << c;
+                                                let enabled = (proc_mask & bit) != 0;
+                                                let next_mask = if enabled {
+                                                    proc_mask & !bit
+                                                } else {
+                                                    proc_mask | bit
+                                                };
+                                                div()
+                                                    .id(("insp-cpu-bit", c))
+                                                    .min_w(px(24.))
+                                                    .h(px(20.))
+                                                    .px_1()
+                                                    .rounded(px(4.))
+                                                    .bg(if enabled {
+                                                        p.accent.alpha(0.22)
+                                                    } else {
+                                                        p.card_bg
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if enabled {
+                                                        p.accent.alpha(0.55)
+                                                    } else {
+                                                        p.border_subtle
+                                                    })
+                                                    .hover(move |s| s.bg(p.surface_hover))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(10.))
+                                                    .font_features(tabular_nums())
+                                                    .font_weight(if enabled {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if enabled {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_muted
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_pid_affinity(pid, next_mask, cx);
+                                                    }))
+                                                    .child(c.to_string())
+                                            })),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(!self.selected_proc_connections.is_empty(), |col| {
+                        let conns = self.selected_proc_connections.iter().take(8).cloned().collect::<Vec<_>>();
+                        let total = self.selected_proc_connections.len();
+                        col.child(
+                            v_flex()
+                                .pt_2p5()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(format!("Conexiones de red ({total})")),
+                                )
+                                .children(conns.into_iter().map(|c| {
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(5.))
+                                        .bg(p.card_bg)
+                                        .border_1()
+                                        .border_color(p.border_subtle)
+                                        .text_size(px(10.5))
+                                        .font_features(tabular_nums())
+                                        .text_color(p.text_secondary)
+                                        .truncate()
+                                        .child(format!(
+                                            "{} {}:{} → {}:{} [{}]",
+                                            c.protocol.label(),
+                                            c.local_addr,
+                                            c.local_port,
+                                            c.remote_addr,
+                                            c.remote_port,
+                                            c.state
+                                        ))
+                                })),
+                        )
+                    })
+                    .when_some(
+                        details.filter(|d| !d.loaded_modules.is_empty()),
+                        |col, d| {
+                            let count = d.loaded_modules.len();
+                            let mods = d.loaded_modules.clone();
+                            col.child(
+                                v_flex()
+                                    .pt_2p5()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .id("insp-mod-toggle")
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_inspector_modules = !this.show_inspector_modules;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(format!("Módulos cargados ({count})")),
+                                            )
+                                            .child(
+                                                Icon::new(if self.show_inspector_modules {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .size(px(12.))
+                                                .text_color(p.text_muted),
+                                            ),
+                                    )
+                                    .when(self.show_inspector_modules, |mcol| {
+                                        mcol.child(
+                                            h_flex()
+                                                .w_full()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .children(mods.into_iter().map(|name| {
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(p.card_bg)
+                                                        .border_1()
+                                                        .border_color(p.border_subtle)
+                                                        .text_size(px(10.))
+                                                        .text_color(p.text_secondary)
+                                                        .child(name)
+                                                })),
+                                        )
+                                    }),
+                            )
+                        },
+                    ),
             )
             .child(
                 h_flex()
@@ -2005,6 +2939,8 @@ impl MonitorView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .font_features(tabular_nums())
                     .text_color(p.text_primary)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
                     .when(align_right, |d| d.flex().justify_end())
                     .child(top_value),
             )
@@ -2012,6 +2948,8 @@ impl MonitorView {
                 h_flex()
                     .gap_1()
                     .items_center()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
                     .when(align_right, |r| r.justify_end())
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
@@ -2031,9 +2969,9 @@ impl MonitorView {
             );
 
         if flex_grow {
-            el = el.flex_1().min_w_0();
+            el = el.flex_1().min_w(px(140.)).overflow_hidden();
         } else if let Some(w) = width {
-            el = el.w(w).flex_shrink_0();
+            el = el.w(w).flex_shrink_0().overflow_hidden();
             if !align_right {
                 el = el.pl_2();
             }
@@ -2053,9 +2991,9 @@ fn selected_accent_bar(color: Hsla) -> impl IntoElement {
         .bg(color)
 }
 
-fn pid_cell(pid: Option<u32>, p: UiPalette) -> impl IntoElement {
+fn pid_cell(width: Pixels, pid: Option<u32>, p: UiPalette) -> impl IntoElement {
     h_flex()
-        .w(COL_PID)
+        .w(width)
         .flex_shrink_0()
         .justify_end()
         .text_xs()
@@ -2142,7 +3080,7 @@ fn io_cell(width: Pixels, bytes: u64, p: UiPalette) -> impl IntoElement {
         })
 }
 
-fn status_cell(status: &str, p: UiPalette) -> impl IntoElement {
+fn status_cell(width: Pixels, status: &str, p: UiPalette) -> impl IntoElement {
     let status_dot_color = match status {
         "En ejecución" => p.success,
         "Detenido" | "Zombi" => p.warning,
@@ -2150,7 +3088,7 @@ fn status_cell(status: &str, p: UiPalette) -> impl IntoElement {
     };
 
     h_flex()
-        .w(COL_STATUS)
+        .w(width)
         .flex_shrink_0()
         .pl_2()
         .gap_1p5()
@@ -2287,4 +3225,35 @@ fn ctx_menu_divider(p: UiPalette) -> impl IntoElement {
         .h(px(1.))
         .my_1()
         .bg(p.border_subtle)
+}
+
+fn inline_badge(label: &'static str, fg: Hsla, bg: Hsla) -> impl IntoElement {
+    div()
+        .px_1p5()
+        .py(px(0.5))
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .bg(bg)
+        .text_size(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .whitespace_nowrap()
+        .child(label)
+}
+
+fn sig_cell(width: Pixels, status: SignatureStatus, p: UiPalette) -> impl IntoElement {
+    let color = match status {
+        SignatureStatus::Valid => p.success,
+        SignatureStatus::Unsigned => p.warning,
+        SignatureStatus::Invalid => p.danger,
+        SignatureStatus::Pending => p.text_muted,
+    };
+    div()
+        .w(width)
+        .flex_shrink_0()
+        .pl_2()
+        .text_xs()
+        .truncate()
+        .text_color(color)
+        .child(status.label())
 }

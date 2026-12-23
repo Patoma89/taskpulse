@@ -6,13 +6,15 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use monitor_core::HistoryProcessSnapshot;
+use monitor_core::{HistoryProcessSnapshot, SignatureStatus, SortOrder};
 use monitor_core::format::{format_bytes, format_percent, format_rate, format_rate_unit};
 
 use crate::charts::{mini_sparkline, stepped_history_chart};
 use crate::icon_cache::render_process_icon;
 use crate::palette::{UiPalette, card_shadow, tabular_nums, warm_cell_bg};
-use crate::{HistoryMetric, HistoryTableMode, MonitorView};
+use crate::{
+    HistoryMetric, HistorySortColumn, HistoryTableMode, MonitorView, render_sortable_col_header,
+};
 
 struct HistorySeriesData {
     values: Vec<f32>,
@@ -22,15 +24,17 @@ struct HistorySeriesData {
     accent: Hsla,
 }
 
-struct HistoryProcessRow {
-    pid: u32,
-    name: String,
+pub(crate) struct HistoryProcessRow {
+    pub(crate) pid: u32,
+    pub(crate) name: String,
     exe_path: Option<String>,
     count: usize,
     cpu_percent: f32,
     memory_bytes: u64,
     disk_bytes_per_sec: f64,
     status: String,
+    is_32bit: bool,
+    signature_status: SignatureStatus,
 }
 
 impl MonitorView {
@@ -372,7 +376,15 @@ impl MonitorView {
                                     .child(format!("{row_count} proceso(s)")),
                             ),
                     )
-                    .child(
+                    .child({
+                        let default_col = match self.history_metric {
+                            HistoryMetric::Memory => HistorySortColumn::Memory,
+                            HistoryMetric::Disk => HistorySortColumn::Disk,
+                            _ => HistorySortColumn::Cpu,
+                        };
+                        let (active_col, active_order) = self
+                            .history_sort
+                            .unwrap_or((default_col, SortOrder::Descending));
                         h_flex()
                             .w_full()
                             .h(px(28.))
@@ -384,13 +396,84 @@ impl MonitorView {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_muted)
-                            .child(div().flex_1().min_w_0().child("Nombre"))
+                            .child(
+                                render_sortable_col_header(
+                                    "hist-sort-name",
+                                    "Nombre",
+                                    active_col == HistorySortColumn::Name,
+                                    active_order,
+                                    false,
+                                    p,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_history_sort(HistorySortColumn::Name, cx);
+                                })),
+                            )
                             .child(div().w(px(84.)).flex_shrink_0().child("Tendencia"))
-                            .child(div().w(px(68.)).flex_shrink_0().flex().justify_end().child("CPU"))
-                            .child(div().w(px(88.)).flex_shrink_0().flex().justify_end().child("Memoria"))
-                            .child(div().w(px(88.)).flex_shrink_0().flex().justify_end().child("Disco"))
-                            .child(div().w(px(96.)).flex_shrink_0().pl_2().child("Estado")),
-                    )
+                            .child(
+                                render_sortable_col_header(
+                                    "hist-sort-cpu",
+                                    "CPU",
+                                    active_col == HistorySortColumn::Cpu,
+                                    active_order,
+                                    true,
+                                    p,
+                                )
+                                .w(px(68.))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_history_sort(HistorySortColumn::Cpu, cx);
+                                })),
+                            )
+                            .child(
+                                render_sortable_col_header(
+                                    "hist-sort-mem",
+                                    "Memoria",
+                                    active_col == HistorySortColumn::Memory,
+                                    active_order,
+                                    true,
+                                    p,
+                                )
+                                .w(px(88.))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_history_sort(HistorySortColumn::Memory, cx);
+                                })),
+                            )
+                            .child(
+                                render_sortable_col_header(
+                                    "hist-sort-disk",
+                                    "Disco",
+                                    active_col == HistorySortColumn::Disk,
+                                    active_order,
+                                    true,
+                                    p,
+                                )
+                                .w(px(88.))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_history_sort(HistorySortColumn::Disk, cx);
+                                })),
+                            )
+                            .child(
+                                render_sortable_col_header(
+                                    "hist-sort-status",
+                                    "Estado",
+                                    active_col == HistorySortColumn::Status,
+                                    active_order,
+                                    false,
+                                    p,
+                                )
+                                .w(px(96.))
+                                .flex_shrink_0()
+                                .pl_2()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_history_sort(HistorySortColumn::Status, cx);
+                                })),
+                            )
+                    })
                     .child(
                         div()
                             .id("hist-rows-scroll")
@@ -654,19 +737,53 @@ impl MonitorView {
         let mem_pct =
             (row.memory_bytes as f32 / self.snapshot.memory.total_bytes.max(1) as f32) * 100.0;
         let pid = row.pid;
+        let is_selected = self.history_selected_idx == Some(idx);
+
+        let fallback = self.last_proc_flags.get(&trend_key).copied();
+        let is_32bit = row.is_32bit || fallback.is_some_and(|(b, _)| b);
+        let sig_status = if row.signature_status != SignatureStatus::Pending {
+            row.signature_status
+        } else {
+            fallback.map(|(_, s)| s).unwrap_or(SignatureStatus::Pending)
+        };
+        let show_32bit = self.settings.badge_32bit && is_32bit;
+        let show_sig_bad = self.settings.badge_signature
+            && matches!(sig_status, SignatureStatus::Unsigned | SignatureStatus::Invalid);
 
         h_flex()
             .id(("hist-proc-row", idx))
+            .relative()
             .w_full()
             .h(px(32.))
             .px_2p5()
             .gap_2p5()
             .rounded(px(6.))
-            .when(idx.is_multiple_of(2), |r| r.bg(p.canvas_bg.alpha(0.32)))
-            .hover(move |s| s.bg(p.surface_hover))
+            .when(is_selected, |r| {
+                r.bg(p.surface_selected).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(5.))
+                        .bottom(px(5.))
+                        .w(px(3.))
+                        .rounded_r(px(2.))
+                        .bg(p.accent),
+                )
+            })
+            .when(!is_selected && idx.is_multiple_of(2), |r| {
+                r.bg(p.canvas_bg.alpha(0.32))
+            })
+            .hover(move |s| {
+                s.bg(if is_selected {
+                    p.surface_selected
+                } else {
+                    p.surface_hover
+                })
+            })
             .cursor_pointer()
             .items_center()
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.history_selected_idx = Some(idx);
                 this.jump_to_process_details(pid, cx);
             }))
             .child(
@@ -686,6 +803,41 @@ impl MonitorView {
                             .text_color(p.text_primary)
                             .child(row.name.clone()),
                     )
+                    .when(show_32bit, |r| {
+                        r.child(
+                            div()
+                                .px_1p5()
+                                .py(px(0.5))
+                                .flex_shrink_0()
+                                .rounded(px(4.))
+                                .bg(p.surface_elevated)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .whitespace_nowrap()
+                                .child("32 bits"),
+                        )
+                    })
+                    .when(show_sig_bad, |r| {
+                        let (lbl, fg) = if sig_status == SignatureStatus::Invalid {
+                            ("Firma no válida", p.danger)
+                        } else {
+                            ("Sin firma", p.warning)
+                        };
+                        r.child(
+                            div()
+                                .px_1p5()
+                                .py(px(0.5))
+                                .flex_shrink_0()
+                                .rounded(px(4.))
+                                .bg(fg.alpha(0.12))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .whitespace_nowrap()
+                                .child(lbl),
+                        )
+                    })
                     .child(
                         div()
                             .flex_shrink_0()
@@ -874,7 +1026,7 @@ impl MonitorView {
         }
     }
 
-    fn build_history_process_rows(&self, window_samples: usize) -> Vec<HistoryProcessRow> {
+    pub(crate) fn build_history_process_rows(&self, window_samples: usize) -> Vec<HistoryProcessRow> {
         let needle = self.global_query.trim().to_lowercase();
         let samples = &self.snapshot.history.sample_top_processes;
 
@@ -899,6 +1051,8 @@ impl MonitorView {
                             memory_bytes: p.memory_bytes,
                             disk_bytes_per_sec: p.total_disk_bytes() as f64,
                             status: p.status.clone(),
+                            is_32bit: p.is_32bit,
+                            signature_status: p.signature_status,
                         })
                         .collect()
                 }
@@ -913,6 +1067,8 @@ impl MonitorView {
                     mem_max: u64,
                     disk_sum: f64,
                     status: String,
+                    is_32bit: bool,
+                    signature_status: SignatureStatus,
                 }
 
                 let skip = samples.len().saturating_sub(window_samples);
@@ -929,12 +1085,18 @@ impl MonitorView {
                             mem_max: 0,
                             disk_sum: 0.0,
                             status: item.status.clone(),
+                            is_32bit: item.is_32bit,
+                            signature_status: item.signature_status,
                         });
                         entry.pid = item.pid;
                         entry.samples += 1;
                         entry.cpu_sum += item.cpu_percent;
                         entry.mem_max = entry.mem_max.max(item.memory_bytes);
                         entry.disk_sum += item.disk_bytes_per_sec;
+                        entry.is_32bit = entry.is_32bit || item.is_32bit;
+                        if item.signature_status != SignatureStatus::Pending {
+                            entry.signature_status = item.signature_status;
+                        }
                         if entry.exe_path.is_none() && item.exe_path.is_some() {
                             entry.exe_path = item.exe_path.clone();
                         }
@@ -952,6 +1114,8 @@ impl MonitorView {
                             memory_bytes: a.mem_max,
                             disk_bytes_per_sec: a.disk_sum / a.samples.max(1) as f64,
                             status: a.status,
+                            is_32bit: a.is_32bit,
+                            signature_status: a.signature_status,
                         }
                     })
                     .collect()
@@ -964,13 +1128,29 @@ impl MonitorView {
             });
         }
 
-        rows.sort_by(|a, b| match self.history_metric {
-            HistoryMetric::Memory => b.memory_bytes.cmp(&a.memory_bytes),
-            HistoryMetric::Disk => b.disk_bytes_per_sec.total_cmp(&a.disk_bytes_per_sec),
-            _ => b
-                .cpu_percent
-                .total_cmp(&a.cpu_percent)
-                .then_with(|| b.memory_bytes.cmp(&a.memory_bytes)),
+        let default_col = match self.history_metric {
+            HistoryMetric::Memory => HistorySortColumn::Memory,
+            HistoryMetric::Disk => HistorySortColumn::Disk,
+            _ => HistorySortColumn::Cpu,
+        };
+        let (sort_col, sort_order) = self
+            .history_sort
+            .unwrap_or((default_col, SortOrder::Descending));
+        rows.sort_by(|a, b| {
+            let ord = match sort_col {
+                HistorySortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                HistorySortColumn::Cpu => a
+                    .cpu_percent
+                    .total_cmp(&b.cpu_percent)
+                    .then_with(|| a.memory_bytes.cmp(&b.memory_bytes)),
+                HistorySortColumn::Memory => a.memory_bytes.cmp(&b.memory_bytes),
+                HistorySortColumn::Disk => a.disk_bytes_per_sec.total_cmp(&b.disk_bytes_per_sec),
+                HistorySortColumn::Status => a.status.to_lowercase().cmp(&b.status.to_lowercase()),
+            };
+            match sort_order {
+                SortOrder::Ascending => ord,
+                SortOrder::Descending => ord.reverse(),
+            }
         });
         rows.truncate(15);
         rows
@@ -987,6 +1167,8 @@ fn row_from_snapshot(s: &HistoryProcessSnapshot) -> HistoryProcessRow {
         memory_bytes: s.memory_bytes,
         disk_bytes_per_sec: s.disk_bytes_per_sec,
         status: s.status.clone(),
+        is_32bit: s.is_32bit,
+        signature_status: s.signature_status,
     }
 }
 

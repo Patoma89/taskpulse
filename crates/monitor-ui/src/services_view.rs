@@ -11,18 +11,20 @@ use gpui_kit::*;
 use monitor_core::ServiceStartMode;
 
 use crate::palette::{UiPalette, card_shadow, tabular_nums};
-use crate::{MonitorView, ServiceContextMenu};
-
-const COL_SVC_KEY: Pixels = px(150.);
-const COL_SVC_PID: Pixels = px(68.);
-const COL_SVC_STATE: Pixels = px(124.);
-const COL_SVC_START: Pixels = px(178.);
+use crate::{
+    MonitorView, ResizableCol, ServiceContextMenu, ServiceSortColumn, render_sortable_col_header,
+};
 
 impl MonitorView {
     pub(crate) fn render_services(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.filtered_services.len();
         let running_count = self.services.iter().filter(|s| s.is_running).count();
         let total_count = self.services.len();
+        let w_display = px(self.col_widths.svc_display);
+        let w_name = px(self.col_widths.svc_name);
+        let w_pid = px(self.col_widths.svc_pid);
+        let w_state = px(self.col_widths.svc_state);
+        let w_start = px(self.col_widths.svc_start);
 
         v_flex()
             .size_full()
@@ -122,17 +124,167 @@ impl MonitorView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_secondary)
-                    .child(div().w(px(230.)).flex_shrink_0().child("Servicio"))
-                    .child(div().w(COL_SVC_KEY).flex_shrink_0().child("Nombre"))
-                    .child(h_flex().w(COL_SVC_PID).flex_shrink_0().justify_end().child("PID"))
-                    .child(div().w(COL_SVC_STATE).flex_shrink_0().pl_2().child("Estado"))
-                    .child(div().w(COL_SVC_START).flex_shrink_0().child("Tipo de inicio"))
+                    .child(
+                        div()
+                            .relative()
+                            .w(w_display)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                render_sortable_col_header(
+                                    "svc-sort-display",
+                                    "Servicio",
+                                    self.service_sort_by == ServiceSortColumn::DisplayName,
+                                    self.service_sort_order,
+                                    false,
+                                    p,
+                                )
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_service_sort(ServiceSortColumn::DisplayName, cx);
+                                })),
+                            )
+                            .child(self.render_col_resize_handle(
+                                "svc-rsz-display",
+                                ResizableCol::SvcDisplay,
+                                false,
+                                p,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(w_name)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                render_sortable_col_header(
+                                    "svc-sort-name",
+                                    "Nombre",
+                                    self.service_sort_by == ServiceSortColumn::Name,
+                                    self.service_sort_order,
+                                    false,
+                                    p,
+                                )
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_service_sort(ServiceSortColumn::Name, cx);
+                                })),
+                            )
+                            .child(self.render_col_resize_handle(
+                                "svc-rsz-name",
+                                ResizableCol::SvcName,
+                                false,
+                                p,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(w_pid)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                render_sortable_col_header(
+                                    "svc-sort-pid",
+                                    "PID",
+                                    self.service_sort_by == ServiceSortColumn::Pid,
+                                    self.service_sort_order,
+                                    true,
+                                    p,
+                                )
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_service_sort(ServiceSortColumn::Pid, cx);
+                                })),
+                            )
+                            .child(self.render_col_resize_handle(
+                                "svc-rsz-pid",
+                                ResizableCol::SvcPid,
+                                false,
+                                p,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(w_state)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                render_sortable_col_header(
+                                    "svc-sort-state",
+                                    "Estado",
+                                    self.service_sort_by == ServiceSortColumn::State,
+                                    self.service_sort_order,
+                                    false,
+                                    p,
+                                )
+                                .w_full()
+                                .pl_2()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_service_sort(ServiceSortColumn::State, cx);
+                                })),
+                            )
+                            .child(self.render_col_resize_handle(
+                                "svc-rsz-state",
+                                ResizableCol::SvcState,
+                                false,
+                                p,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(w_start)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                render_sortable_col_header(
+                                    "svc-sort-start",
+                                    "Tipo de inicio",
+                                    self.service_sort_by == ServiceSortColumn::StartType,
+                                    self.service_sort_order,
+                                    false,
+                                    p,
+                                )
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_service_sort(ServiceSortColumn::StartType, cx);
+                                })),
+                            )
+                            .child(self.render_col_resize_handle(
+                                "svc-rsz-start",
+                                ResizableCol::SvcStart,
+                                false,
+                                p,
+                                cx,
+                            )),
+                    )
                     .child(
                         h_flex()
                             .flex_1()
                             .min_w_0()
+                            .h_full()
+                            .items_center()
                             .justify_between()
-                            .child("Descripción")
+                            .child(
+                                render_sortable_col_header(
+                                    "svc-sort-desc",
+                                    "Descripción",
+                                    self.service_sort_by == ServiceSortColumn::Description,
+                                    self.service_sort_order,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_service_sort(ServiceSortColumn::Description, cx);
+                                })),
+                            )
                             .child(
                                 div()
                                     .font_weight(FontWeight::NORMAL)
@@ -191,7 +343,7 @@ impl MonitorView {
                             uniform_list(
                                 "services-list",
                                 count,
-                                cx.processor(|this, range: Range<usize>, _window, cx| {
+                                cx.processor(move |this, range: Range<usize>, _window, cx| {
                                     let p = this.palette();
                                     let row_h = if this.settings.compact_density {
                                         px(26.)
@@ -296,7 +448,7 @@ impl MonitorView {
                                             })
                                             .child(
                                                 h_flex()
-                                                    .w(px(230.))
+                                                    .w(w_display)
                                                     .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1p5()
@@ -326,7 +478,7 @@ impl MonitorView {
                                             )
                                             .child(
                                                 div()
-                                                    .w(COL_SVC_KEY)
+                                                    .w(w_name)
                                                     .flex_shrink_0()
                                                     .truncate()
                                                     .text_color(p.text_muted)
@@ -334,7 +486,7 @@ impl MonitorView {
                                             )
                                             .child(
                                                 h_flex()
-                                                    .w(COL_SVC_PID)
+                                                    .w(w_pid)
                                                     .flex_shrink_0()
                                                     .justify_end()
                                                     .font_features(tabular_nums())
@@ -347,7 +499,7 @@ impl MonitorView {
                                             )
                                             .child(
                                                 h_flex()
-                                                    .w(COL_SVC_STATE)
+                                                    .w(w_state)
                                                     .flex_shrink_0()
                                                     .pl_2()
                                                     .gap_1p5()
@@ -372,7 +524,7 @@ impl MonitorView {
                                             )
                                             .child(
                                                 div()
-                                                    .w(COL_SVC_START)
+                                                    .w(w_start)
                                                     .flex_shrink_0()
                                                     .text_color(start_color)
                                                     .truncate()

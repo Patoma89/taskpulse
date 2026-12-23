@@ -4,42 +4,52 @@ pub mod connections;
 pub mod file_locks;
 pub mod format;
 pub mod gpu;
+pub mod gpu_proc;
 pub mod hardware;
+pub mod history_store;
 pub mod icons;
+pub mod mcp_server;
 pub mod pawnio;
 pub mod perf_info;
 pub mod process_details;
 pub mod sensors;
 pub mod services;
 pub mod settings;
+pub mod signatures;
 pub mod startup;
 pub mod tray;
 pub mod updater;
+pub mod windows_enum;
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub use actions::{
+    PowerPlanPreset, export_diagnostics_report, get_active_power_plan, get_process_affinity,
     is_autostart_enabled, is_process_elevated, is_taskmgr_replaced, open_url,
-    open_windows_task_manager, relaunch_as_admin, reveal_in_explorer, set_autostart_enabled,
-    set_efficiency_mode, set_process_priority, set_process_suspended, set_taskmgr_replaced,
-    terminate_pids, terminate_process, terminate_process_tree,
+    open_windows_task_manager, relaunch_as_admin, reveal_in_explorer, set_active_power_plan,
+    set_autostart_enabled, set_efficiency_mode, set_process_affinity, set_process_priority,
+    set_process_suspended, set_taskmgr_replaced, terminate_pids, terminate_process,
+    terminate_process_tree, trim_process_working_sets,
 };
 pub use collector::SystemMonitor;
 pub use connections::list_connections;
 pub use file_locks::find_file_lockers;
 pub use gpu::{GpuStats, list_gpus};
+pub use gpu_proc::{PerProcessGpuCollector, parse_pid_from_gpu_instance_name};
 pub use hardware::{
     CpuHardwareInfo, HardwareInfo, MemoryHardwareInfo, MemorySlotInfo, NetworkAdapterInfo,
     NvmeSmartInfo, StorageHardwareInfo, read_hardware_info, read_nvme_smart,
 };
+pub use history_store::{HistoryRecord, HistoryWriter, history_dir, load_recent_history};
 pub use icons::{RawIconBgra, extract_exe_icon_bgra};
+pub use mcp_server::{MCP_LOCAL_ENDPOINT, McpServerHandle, handle_jsonrpc_request, run_mcp_stdio};
 pub use pawnio::{
     DramTimings, PawnIoSample, PawnIoState, PawnIoStatus, download_pawnio_modules,
     is_pawnio_enabled, pawnio_modules_dir, pawnio_status, reconnect_pawnio, set_pawnio_enabled,
 };
 pub use perf_info::{SystemPerfCounters, read_perf_counters};
-pub use process_details::{ProcessDetails, inspect_process_details};
+pub use process_details::{ProcessDetails, inspect_process_details, read_exe_display_name};
 pub use sensors::{CoreCState, SensorReadings, read_sensors};
 pub use services::{
     ServiceEntry, ServiceStartMode, delete_service, extract_service_exe_path, list_services,
@@ -49,14 +59,21 @@ pub use settings::{
     AppSettings, ProcessRule, export_settings_backup, import_settings_json, load_settings,
     save_settings, serialize_settings_json, settings_path,
 };
-pub use startup::{StartupEntry, list_startup_items, set_startup_enabled};
+pub use signatures::{SignatureInfo, SignatureStatus, SignatureVerifier};
+pub use startup::{StartupEntry, StartupKind, list_startup_items, set_startup_enabled};
 pub use tray::{
-    TrayController, TrayEvent, TrayWorkArea, hide_main_window, show_main_window, toggle_main_window,
+    DwmBackdropKind, TrayController, TrayEvent, TrayWorkArea, hide_main_window,
+    is_system_display_off_or_suspended, primary_work_area, set_window_topmost_by_title,
+    show_main_window, sync_window_dwm_backdrop, toggle_main_window, toggle_maximize_main_window,
 };
 pub use updater::{
     CURRENT_VERSION, UpdateCheckOutcome, UpdateReleaseInfo, check_for_updates,
     download_and_prepare_update, is_allowed_download_url, is_newer_version, launch_update_swapper,
     parse_semver,
+};
+pub use windows_enum::{
+    AppWindowInfo, ProcessKind, close_window_hwnd, enumerate_visible_windows, focus_window_hwnd,
+    is_windows_system_process, minimize_window_hwnd,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +104,19 @@ pub enum SortColumn {
     Cpu,
     Memory,
     Disk,
+    DiskRead,
+    DiskWrite,
+    Signature,
     Status,
+}
+
+pub fn signature_sort_rank(status: SignatureStatus) -> u8 {
+    match status {
+        SignatureStatus::Invalid => 0,
+        SignatureStatus::Unsigned => 1,
+        SignatureStatus::Pending => 2,
+        SignatureStatus::Valid => 3,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,18 +139,48 @@ pub struct ProcessEntry {
     pub pid: u32,
     pub parent_pid: Option<u32>,
     pub name: String,
+    #[serde(default)]
+    pub display_name: String,
     pub exe_path: Option<String>,
+    #[serde(default)]
+    pub command_line: String,
     pub cpu_percent: f32,
     pub memory_bytes: u64,
     pub disk_read_bytes: u64,
     pub disk_write_bytes: u64,
     pub status: String,
     pub run_time_secs: u64,
+    #[serde(default)]
+    pub is_32bit: bool,
+    #[serde(default)]
+    pub is_elevated_user: bool,
+    #[serde(default)]
+    pub is_not_responding: bool,
+    #[serde(default)]
+    pub signature_status: SignatureStatus,
+    #[serde(default)]
+    pub signature_signer: Option<String>,
+    #[serde(default)]
+    pub kind: ProcessKind,
+    #[serde(default)]
+    pub windows: Vec<AppWindowInfo>,
+    #[serde(default)]
+    pub gpu_percent: f32,
+    #[serde(default)]
+    pub net_bytes_per_sec: f64,
 }
 
 impl ProcessEntry {
     pub fn total_disk_bytes(&self) -> u64 {
         self.disk_read_bytes.saturating_add(self.disk_write_bytes)
+    }
+
+    pub fn label(&self) -> &str {
+        if self.display_name.is_empty() {
+            &self.name
+        } else {
+            &self.display_name
+        }
     }
 }
 
@@ -240,6 +299,10 @@ pub struct HistoryProcessSnapshot {
     pub memory_bytes: u64,
     pub disk_bytes_per_sec: f64,
     pub status: String,
+    #[serde(default)]
+    pub is_32bit: bool,
+    #[serde(default)]
+    pub signature_status: SignatureStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -475,26 +538,66 @@ pub struct SystemSnapshot {
     pub history: HistoryBuffer,
 }
 
+/// Matches `query` (supporting `|` OR-separated keywords) against any haystack string.
+pub fn matches_multi_query(haystacks: &[&str], query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let tokens: Vec<String> = trimmed
+        .split('|')
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.iter().any(|tok| {
+        haystacks
+            .iter()
+            .any(|h| h.to_lowercase().contains(tok.as_str()))
+    })
+}
+
 /// Filters and sorts a slice of processes for table display.
+/// Supports `|` OR-keywords, searches friendly name, exe name, PID, path, open window titles,
+/// and full command line (skipping digit-only tokens when matching command lines).
 pub fn filter_and_sort_processes(
     processes: &[ProcessEntry],
     query: &str,
     sort_by: SortColumn,
     order: SortOrder,
 ) -> Vec<ProcessEntry> {
-    let needle = query.trim().to_lowercase();
+    let tokens: Vec<String> = query
+        .trim()
+        .split('|')
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
     let mut filtered: Vec<ProcessEntry> = processes
         .iter()
         .filter(|proc_item| {
-            if needle.is_empty() {
+            if tokens.is_empty() {
                 return true;
             }
-            proc_item.name.to_lowercase().contains(&needle)
-                || proc_item.pid.to_string().contains(&needle)
-                || proc_item
-                    .exe_path
-                    .as_deref()
-                    .is_some_and(|p| p.to_lowercase().contains(&needle))
+            let pid_str = proc_item.pid.to_string();
+            tokens.iter().any(|needle| {
+                let digits_only = needle.chars().all(|c| c.is_ascii_digit());
+                proc_item.label().to_lowercase().contains(needle)
+                    || proc_item.name.to_lowercase().contains(needle)
+                    || pid_str.contains(needle)
+                    || proc_item
+                        .exe_path
+                        .as_deref()
+                        .is_some_and(|p| p.to_lowercase().contains(needle))
+                    || proc_item
+                        .windows
+                        .iter()
+                        .any(|w| w.title.to_lowercase().contains(needle))
+                    || (!digits_only
+                        && !proc_item.command_line.is_empty()
+                        && proc_item.command_line.to_lowercase().contains(needle))
+            })
         })
         .cloned()
         .collect();
@@ -502,9 +605,9 @@ pub fn filter_and_sort_processes(
     filtered.sort_by(|a, b| {
         let ord = match sort_by {
             SortColumn::Name => a
-                .name
+                .label()
                 .to_lowercase()
-                .cmp(&b.name.to_lowercase())
+                .cmp(&b.label().to_lowercase())
                 .then_with(|| a.pid.cmp(&b.pid)),
             SortColumn::Pid => a.pid.cmp(&b.pid),
             SortColumn::Cpu => a
@@ -518,6 +621,18 @@ pub fn filter_and_sort_processes(
             SortColumn::Disk => a
                 .total_disk_bytes()
                 .cmp(&b.total_disk_bytes())
+                .then_with(|| a.pid.cmp(&b.pid)),
+            SortColumn::DiskRead => a
+                .disk_read_bytes
+                .cmp(&b.disk_read_bytes)
+                .then_with(|| a.pid.cmp(&b.pid)),
+            SortColumn::DiskWrite => a
+                .disk_write_bytes
+                .cmp(&b.disk_write_bytes)
+                .then_with(|| a.pid.cmp(&b.pid)),
+            SortColumn::Signature => signature_sort_rank(a.signature_status)
+                .cmp(&signature_sort_rank(b.signature_status))
+                .then_with(|| a.label().to_lowercase().cmp(&b.label().to_lowercase()))
                 .then_with(|| a.pid.cmp(&b.pid)),
             SortColumn::Status => a.status.cmp(&b.status).then_with(|| a.pid.cmp(&b.pid)),
         };
@@ -540,14 +655,55 @@ mod tests {
             pid,
             parent_pid: None,
             name: name.to_string(),
+            display_name: String::new(),
             exe_path: Some(format!(r"C:\Apps\{name}.exe")),
+            command_line: String::new(),
             cpu_percent: cpu,
             memory_bytes: mem,
             disk_read_bytes: 100,
             disk_write_bytes: 200,
             status: "En ejecución".to_string(),
             run_time_secs: 42,
+            is_32bit: false,
+            is_elevated_user: false,
+            is_not_responding: false,
+            signature_status: SignatureStatus::Pending,
+            signature_signer: None,
+            kind: ProcessKind::Background,
+            windows: Vec::new(),
+            gpu_percent: 0.0,
+            net_bytes_per_sec: 0.0,
         }
+    }
+
+    #[test]
+    fn filter_supports_or_keywords_and_skips_digits_in_cmdline() {
+        let mut a = sample_process(10, "node.exe", 1.0, 1000);
+        a.command_line = "node server-999.js --port 8080".to_string();
+        let b = sample_process(20, "python.exe", 2.0, 2000);
+        let c = sample_process(30, "notepad.exe", 3.0, 3000);
+        let list = vec![a, b, c];
+
+        let or_hit = filter_and_sort_processes(&list, "python | server-999", SortColumn::Pid, SortOrder::Ascending);
+        assert_eq!(or_hit.len(), 2);
+
+        let digit_skip = filter_and_sort_processes(&list, "8080", SortColumn::Pid, SortOrder::Ascending);
+        assert!(digit_skip.is_empty());
+
+        assert!(matches_multi_query(&["Servicio de red", "spooler"], "audio | spool"));
+        assert!(!matches_multi_query(&["Servicio de red"], "audio | video"));
+    }
+
+    #[test]
+    fn process_entry_label_and_filter_use_display_name() {
+        let mut p = sample_process(505, "chrome.exe", 5.0, 100_000);
+        assert_eq!(p.label(), "chrome.exe");
+        p.display_name = "Google Chrome".to_string();
+        assert_eq!(p.label(), "Google Chrome");
+        let list = vec![p];
+        let hit = filter_and_sort_processes(&list, "google", SortColumn::Name, SortOrder::Ascending);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].pid, 505);
     }
 
     #[test]
@@ -600,5 +756,37 @@ mod tests {
         let by_pid = filter_and_sort_processes(&list, "303", SortColumn::Pid, SortOrder::Ascending);
         assert_eq!(by_pid.len(), 1);
         assert_eq!(by_pid[0].name, "gamma.exe");
+    }
+
+    #[test]
+    fn filter_and_sort_supports_disk_read_write_and_signature() {
+        let mut p1 = sample_process(1, "valid.exe", 0.0, 100);
+        p1.disk_read_bytes = 50;
+        p1.disk_write_bytes = 900;
+        p1.signature_status = SignatureStatus::Valid;
+
+        let mut p2 = sample_process(2, "unsigned.exe", 0.0, 100);
+        p2.disk_read_bytes = 500;
+        p2.disk_write_bytes = 100;
+        p2.signature_status = SignatureStatus::Unsigned;
+
+        let mut p3 = sample_process(3, "invalid.exe", 0.0, 100);
+        p3.disk_read_bytes = 250;
+        p3.disk_write_bytes = 400;
+        p3.signature_status = SignatureStatus::Invalid;
+
+        let list = vec![p1, p2, p3];
+
+        let by_read =
+            filter_and_sort_processes(&list, "", SortColumn::DiskRead, SortOrder::Descending);
+        assert_eq!(by_read.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![2, 3, 1]);
+
+        let by_write =
+            filter_and_sort_processes(&list, "", SortColumn::DiskWrite, SortOrder::Descending);
+        assert_eq!(by_write.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![1, 3, 2]);
+
+        let by_sig =
+            filter_and_sort_processes(&list, "", SortColumn::Signature, SortOrder::Ascending);
+        assert_eq!(by_sig.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![3, 2, 1]);
     }
 }

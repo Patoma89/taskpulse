@@ -72,6 +72,7 @@ mod win_sensors {
     use std::collections::BTreeMap;
     use std::ffi::c_void;
     use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{CloseHandle, FILETIME, HMODULE};
     use windows::Win32::Storage::FileSystem::{
@@ -143,6 +144,8 @@ mod win_sensors {
         base_mhz: u32,
         prev_times: Option<(u64, u64, u64)>,
         nvml: Option<NvmlApi>,
+        last_disk_temp_at: Option<Instant>,
+        cached_disk_temp: (Option<f32>, Option<f32>, Option<f32>),
     }
 
     // Safety: Win32 PDH query handles and NVML C function pointers are guarded by Mutex.
@@ -166,6 +169,8 @@ mod win_sensors {
                 base_mhz,
                 prev_times,
                 nvml,
+                last_disk_temp_at: None,
+                cached_disk_temp: (None, None, None),
             }
         }
     }
@@ -203,9 +208,21 @@ mod win_sensors {
             if let Some(ref nvml) = guard.nvml {
                 sample_nvml(nvml, &mut out);
             }
+            let refresh_disk_temp = guard
+                .last_disk_temp_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            if refresh_disk_temp {
+                let mut w = None;
+                let mut c = None;
+                let t = sample_disk_temperature(&mut w, &mut c);
+                guard.cached_disk_temp = (t, w, c);
+                guard.last_disk_temp_at = Some(Instant::now());
+            }
+            let (dt, dw, dc) = guard.cached_disk_temp;
+            out.disk_temp_c = dt;
+            out.disk_warn_temp_c = dw;
+            out.disk_crit_temp_c = dc;
         }
-
-        out.disk_temp_c = sample_disk_temperature(&mut out.disk_warn_temp_c, &mut out.disk_crit_temp_c);
         let (batt, on_ac) = sample_power_status();
         out.battery_percent = batt;
         out.on_ac_power = on_ac;

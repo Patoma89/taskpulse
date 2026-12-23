@@ -8,7 +8,7 @@ use gpui_kit::*;
 use monitor_core::{CURRENT_VERSION, PawnIoState, reveal_in_explorer, settings_path};
 
 use crate::palette::{
-    AccentPreset, BackdropMode, UiPalette, render_labeled_toggle_switch, tabular_nums,
+    AccentPreset, BackdropMode, GlassTheme, UiPalette, render_labeled_toggle_switch, tabular_nums,
 };
 use crate::{MonitorView, SettingsSection, UpdateUiState};
 
@@ -357,7 +357,7 @@ impl MonitorView {
         let seg_border = settings_card_border(p);
 
         let mut backdrop_pills: Vec<AnyElement> = Vec::new();
-        for mode in [BackdropMode::MicaAlt, BackdropMode::Acrylic, BackdropMode::Opaque] {
+        for mode in BackdropMode::all() {
             let active = self.backdrop_mode == mode;
             backdrop_pills.push(
                 div()
@@ -391,6 +391,77 @@ impl MonitorView {
             );
         }
 
+        let mut glass_theme_pills: Vec<AnyElement> = Vec::new();
+        for theme in GlassTheme::all() {
+            let active = self.glass_theme == theme;
+            glass_theme_pills.push(
+                div()
+                    .id(("cfg-gtheme", theme as usize))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(5.))
+                    .bg(if active {
+                        seg_active
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(move |s| s.bg(seg_hover))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_glass_theme(theme, cx);
+                    }))
+                    .child(theme.label())
+                    .into_any_element(),
+            );
+        }
+
+        let mut opacity_pills: Vec<AnyElement> = Vec::new();
+        for val in [20u8, 35, 45, 60, 75, 90, 100] {
+            let active = self.glass_opacity == val;
+            opacity_pills.push(
+                div()
+                    .id(("cfg-gop", val as usize))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .bg(if active {
+                        seg_active
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(move |s| s.bg(seg_hover))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_features(tabular_nums())
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_glass_opacity(val, cx);
+                    }))
+                    .child(format!("{val}%"))
+                    .into_any_element(),
+            );
+        }
+
         v_flex()
             .gap(px(4.))
             .max_w(px(1040.))
@@ -420,7 +491,7 @@ impl MonitorView {
             .child(settings_card(
                 IconName::Layers,
                 "Material de fondo (Windows 11)",
-                "Usa Mica Alt o Acrylic nativos de DWM para dejar pasar el fondo del escritorio.",
+                "Usa Acrylic, Mica, Mica Alt o Glass nativos de DWM para dejar pasar el escritorio.",
                 p,
                 h_flex()
                     .p(px(2.))
@@ -430,6 +501,209 @@ impl MonitorView {
                     .border_color(seg_border)
                     .gap(px(2.))
                     .children(backdrop_pills),
+            ))
+            .child(settings_card(
+                IconName::Sparkles,
+                "Opacidad del cristal",
+                "Controla cuánto se transparenta el fondo del escritorio en la interfaz.",
+                p,
+                h_flex()
+                    .p(px(2.))
+                    .rounded(px(6.))
+                    .bg(seg_bg)
+                    .border_1()
+                    .border_color(seg_border)
+                    .gap(px(2.))
+                    .children(opacity_pills),
+            ))
+            .child(settings_card(
+                IconName::Monitor,
+                "Tema Glass",
+                "Selecciona el tinte base del cristal en el modo Command Center.",
+                p,
+                h_flex()
+                    .p(px(2.))
+                    .rounded(px(6.))
+                    .bg(seg_bg)
+                    .border_1()
+                    .border_color(seg_border)
+                    .gap(px(2.))
+                    .children(glass_theme_pills),
+            ))
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(settings_card_bg(p))
+                    .border_1()
+                    .border_color(settings_card_border(p))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .id("cfg-badges-header")
+                            .w_full()
+                            .px_4()
+                            .py_3p5()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_badges_expanded = !this.show_badges_expanded;
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_4()
+                                    .child(card_icon_box(IconName::Tag, p))
+                                    .child(card_title_desc(
+                                        "Marcas junto a los nombres",
+                                        "Controla los indicadores «32 bits», «No responde», «Firma digital» y escudo de administrador.",
+                                        p,
+                                    )),
+                            )
+                            .child(
+                                Icon::new(if self.show_badges_expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(px(14.))
+                                .text_color(p.text_muted),
+                            ),
+                    )
+                    .when(self.show_badges_expanded, |box_el| {
+                        box_el.child(
+                            v_flex()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(settings_divider_color(p))
+                                .pl(px(54.))
+                                .pr_4()
+                                .py_2p5()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .child(div().text_color(p.text_primary).child("32 bits"))
+                                        .child(render_labeled_toggle_switch(
+                                            "cfg-bdg-32",
+                                            s.badge_32bit,
+                                            true,
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_setting(cx, |st| {
+                                                    st.badge_32bit = !st.badge_32bit
+                                                });
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .child(div().text_color(p.text_primary).child("No responde"))
+                                        .child(render_labeled_toggle_switch(
+                                            "cfg-bdg-hung",
+                                            s.badge_not_responding,
+                                            true,
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_setting(cx, |st| {
+                                                    st.badge_not_responding =
+                                                        !st.badge_not_responding
+                                                });
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .child(
+                                            div().text_color(p.text_primary).child("Firma digital"),
+                                        )
+                                        .child(render_labeled_toggle_switch(
+                                            "cfg-bdg-sig",
+                                            s.badge_signature,
+                                            true,
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_setting(cx, |st| {
+                                                    st.badge_signature = !st.badge_signature
+                                                });
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .text_color(p.text_primary)
+                                                .child("Escudo de administrador"),
+                                        )
+                                        .child(render_labeled_toggle_switch(
+                                            "cfg-bdg-admin",
+                                            s.badge_admin_shield,
+                                            true,
+                                            p,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_setting(cx, |st| {
+                                                    st.badge_admin_shield = !st.badge_admin_shield
+                                                });
+                                            }),
+                                        )),
+                                ),
+                        )
+                    }),
+            )
+            .child(settings_card(
+                IconName::Pause,
+                "Pausar ordenación al señalar",
+                "Congela el orden de filas mientras el puntero está sobre Procesos para evitar clics erróneos.",
+                p,
+                render_labeled_toggle_switch(
+                    "cfg-pause-sort",
+                    s.pause_sort_on_hover,
+                    true,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_setting(cx, |st| {
+                            st.pause_sort_on_hover = !st.pause_sort_on_hover
+                        });
+                    }),
+                ),
+            ))
+            .child(settings_card(
+                IconName::Shield,
+                "Mostrar columna Firma digital",
+                "Añade la columna opcional con el estado de firma Authenticode en la tabla de Procesos.",
+                p,
+                render_labeled_toggle_switch(
+                    "cfg-sig-col",
+                    s.show_signature_col,
+                    true,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_setting(cx, |st| {
+                            st.show_signature_col = !st.show_signature_col
+                        });
+                    }),
+                ),
             ))
             .child(settings_card(
                 IconName::Palette,
@@ -580,7 +854,7 @@ impl MonitorView {
             ))
             .child(settings_card(
                 IconName::X,
-                "Mantener en la bandeja al cerrar",
+                "Seguir en segundo plano al cerrar la ventana",
                 "Conserva el muestreo y el registro de historial activo al ocultar la ventana.",
                 p,
                 render_labeled_toggle_switch(
@@ -1407,6 +1681,40 @@ impl MonitorView {
                     }),
                 ),
             ))
+            .child(settings_card(
+                IconName::HardDrive,
+                "Persistir historial en disco",
+                "Guarda registros diarios en JSONL local para conservar gráficas entre reinicios.",
+                p,
+                render_labeled_toggle_switch(
+                    "cfg-persist-hist",
+                    s.persist_history_to_disk,
+                    true,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_setting(cx, |st| {
+                            st.persist_history_to_disk = !st.persist_history_to_disk
+                        });
+                    }),
+                ),
+            ))
+            .child(settings_card(
+                IconName::Moon,
+                "Pausar al suspender o apagar pantalla",
+                "Detiene el muestreo y las actualizaciones en segundo plano durante el modo de espera moderno.",
+                p,
+                render_labeled_toggle_switch(
+                    "cfg-pause-standby",
+                    s.pause_on_display_off,
+                    true,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_setting(cx, |st| {
+                            st.pause_on_display_off = !st.pause_on_display_off
+                        });
+                    }),
+                ),
+            ))
             .child(
                 v_flex()
                     .w_full()
@@ -1484,6 +1792,22 @@ impl MonitorView {
     }
 
     fn render_settings_ai(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.mcp_server.is_some();
+        let status_label = if active {
+            format!("Activo en {}", monitor_core::MCP_LOCAL_ENDPOINT)
+        } else if let Some(ref err) = self.mcp_error {
+            format!("Error: {err}")
+        } else {
+            "Detenido · también disponible por stdio con `rustytasks.exe --mcp`".to_string()
+        };
+        let status_color = if active {
+            p.success
+        } else if self.mcp_error.is_some() {
+            p.danger
+        } else {
+            p.text_muted
+        };
+
         v_flex()
             .gap(px(4.))
             .max_w(px(1040.))
@@ -1491,7 +1815,7 @@ impl MonitorView {
             .child(settings_card(
                 IconName::Bot,
                 "Permitir clientes de IA",
-                "Habilita la exposición local de solo lectura de procesos, rendimiento, historial y servicios para asistentes MCP. Nunca permite finalizar tareas ni alterar tu configuración sin permiso.",
+                "Habilita la exposición local de solo lectura de procesos, rendimiento, historial y servicios para asistentes MCP. Nunca expone líneas de comandos ni permite finalizar tareas.",
                 p,
                 h_flex()
                     .items_center()
@@ -1516,6 +1840,38 @@ impl MonitorView {
                         }),
                     )),
             ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .rounded(px(8.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(7.)).rounded_full().bg(status_color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(status_color)
+                                    .child(status_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("POST /mcp · JSON-RPC 2.0"),
+                    ),
+            )
     }
 
     fn render_settings_rules(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {

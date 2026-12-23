@@ -1,5 +1,14 @@
 use std::sync::mpsc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DwmBackdropKind {
+    None,
+    Mica,
+    Acrylic,
+    MicaAlt,
+    Transparent,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TrayWorkArea {
     pub left: f32,
@@ -25,7 +34,9 @@ pub enum TrayEvent {
 }
 
 pub use imp::{
-    TrayController, hide_main_window, show_main_window, toggle_main_window,
+    TrayController, hide_main_window, is_system_display_off_or_suspended, primary_work_area,
+    set_window_topmost_by_title, show_main_window, sync_window_dwm_backdrop, toggle_main_window,
+    toggle_maximize_main_window,
 };
 
 #[cfg(windows)]
@@ -34,13 +45,16 @@ mod imp {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
         DeleteObject, GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
         MONITORINFO, MonitorFromPoint, ReleaseDC,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Power::{
+        POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+    };
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -49,17 +63,37 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW,
         EnumWindows, GetCursorPos, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, HICON,
-        ICONINFO, IsIconic, IsWindowVisible, KillTimer, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, SetTimer,
-        ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-        WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+        ICONINFO, IsIconic, IsWindowVisible, IsZoomed, KillTimer, MSG, PostMessageW, PostQuitMessage,
+        REGISTER_NOTIFICATION_FLAGS, RegisterClassW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        SetForegroundWindow, SetTimer, ShowWindow, ShowWindowAsync, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     };
-    use windows::core::{BOOL, w};
+    use windows::core::{BOOL, GUID, w};
 
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_TRAY_REFRESH: u32 = WM_APP + 2;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const PBT_APMSUSPEND: usize = 0x0004;
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    const PBT_POWERSETTINGCHANGE: usize = 0x8013;
     const TRAY_ICON_ID: u32 = 1;
     const HOVER_TIMER_ID: usize = 1;
+
+    /// `{6fe69556-704a-47a0-8f24-c28d936fda47}` — Windows `GUID_CONSOLE_DISPLAY_STATE`.
+    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_values(
+        0x6fe6_9556,
+        0x704a,
+        0x47a0,
+        [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47],
+    );
+
+    static SYSTEM_POWER_PAUSED: AtomicBool = AtomicBool::new(false);
+
+    pub fn is_system_display_off_or_suspended() -> bool {
+        SYSTEM_POWER_PAUSED.load(Ordering::Relaxed)
+    }
 
     struct SharedMetrics {
         tip: String,
@@ -224,12 +258,23 @@ mod imp {
                 ptr as isize,
             );
 
+            let power_notify = RegisterPowerSettingNotification(
+                HANDLE(hwnd.0),
+                &GUID_CONSOLE_DISPLAY_STATE,
+                REGISTER_NOTIFICATION_FLAGS(0),
+            )
+            .ok();
+
             let _ = ready_tx.send(Some(hwnd.0 as usize));
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            if let Some(hnotify) = power_notify {
+                let _ = UnregisterPowerSettingNotification(hnotify);
             }
 
             let boxed = Box::from_raw(ptr);
@@ -315,6 +360,28 @@ mod imp {
                         }
                     }
                     LRESULT(0)
+                }
+                WM_POWERBROADCAST => {
+                    match wparam.0 {
+                        PBT_APMSUSPEND => {
+                            SYSTEM_POWER_PAUSED.store(true, Ordering::Relaxed);
+                        }
+                        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                            SYSTEM_POWER_PAUSED.store(false, Ordering::Relaxed);
+                        }
+                        PBT_POWERSETTINGCHANGE if lparam.0 != 0 => {
+                            let pbs = lparam.0 as *const POWERBROADCAST_SETTING;
+                            if (*pbs).PowerSetting == GUID_CONSOLE_DISPLAY_STATE
+                                && (*pbs).DataLength >= 1
+                            {
+                                let state = (*pbs).Data[0];
+                                // 0 = display off, 1 = on, 2 = dimmed
+                                SYSTEM_POWER_PAUSED.store(state == 0, Ordering::Relaxed);
+                            }
+                        }
+                        _ => {}
+                    }
+                    LRESULT(1)
                 }
                 WM_TRAY_REFRESH => {
                     if !state_ptr.is_null() {
@@ -513,9 +580,10 @@ mod imp {
         }
     }
 
-    fn find_main_taskpulse_hwnd() -> Option<HWND> {
-        struct Search {
+    fn find_process_hwnd_by_title(target: &str) -> Option<HWND> {
+        struct Search<'a> {
             pid: u32,
+            target: &'a str,
             found: Option<HWND>,
         }
         unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -524,11 +592,11 @@ mod imp {
                 let mut win_pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
                 if win_pid == search.pid {
-                    let mut buf = [0u16; 64];
+                    let mut buf = [0u16; 128];
                     let len = GetWindowTextW(hwnd, &mut buf);
                     if len > 0 {
                         let title = String::from_utf16_lossy(&buf[..len as usize]);
-                        if title == "TaskPulse" {
+                        if title == search.target {
                             search.found = Some(hwnd);
                             return BOOL(0);
                         }
@@ -540,12 +608,208 @@ mod imp {
 
         let mut search = Search {
             pid: unsafe { GetCurrentProcessId() },
+            target,
             found: None,
         };
         unsafe {
             let _ = EnumWindows(Some(enum_cb), LPARAM((&mut search as *mut Search) as isize));
         }
         search.found
+    }
+
+    fn find_main_taskpulse_hwnd() -> Option<HWND> {
+        find_process_hwnd_by_title("TaskPulse")
+    }
+
+    pub fn primary_work_area() -> TrayWorkArea {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        };
+
+        let mut rect = RECT::default();
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut rect as *mut RECT).cast::<c_void>()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+        };
+        if !ok || rect.right <= rect.left || rect.bottom <= rect.top {
+            return TrayWorkArea {
+                left: 0.0,
+                top: 0.0,
+                right: 1920.0,
+                bottom: 1040.0,
+            };
+        }
+        let scale = unsafe {
+            let hdc = GetDC(None);
+            let dpi = if hdc.is_invalid() {
+                96
+            } else {
+                let d = GetDeviceCaps(Some(hdc), LOGPIXELSX);
+                let _ = ReleaseDC(None, hdc);
+                if d > 0 { d } else { 96 }
+            };
+            dpi as f32 / 96.0
+        };
+        let inv = if scale > 0.1 { 1.0 / scale } else { 1.0 };
+        TrayWorkArea {
+            left: rect.left as f32 * inv,
+            top: rect.top as f32 * inv,
+            right: rect.right as f32 * inv,
+            bottom: rect.bottom as f32 * inv,
+        }
+    }
+
+    pub fn sync_window_dwm_backdrop(title: &str, dark_mode: bool, kind: DwmBackdropKind) {
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+        };
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows::Win32::UI::Controls::MARGINS;
+        use windows::core::PCSTR;
+
+        let Some(hwnd) = find_process_hwnd_by_title(title) else {
+            return;
+        };
+        unsafe {
+            let dark_val: u32 = if dark_mode { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_val as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            // Reset legacy SetWindowCompositionAttribute accent state when not using SWCA Transparent
+            // so switching away from Glass never leaves SWCA fighting DWMWA_SYSTEMBACKDROP_TYPE.
+            if kind != DwmBackdropKind::Transparent {
+                #[repr(C)]
+                struct AccentPolicy {
+                    accent_state: u32,
+                    accent_flags: u32,
+                    gradient_color: u32,
+                    animation_id: u32,
+                }
+                #[repr(C)]
+                struct WindowCompositionAttribData {
+                    attrib: u32,
+                    pv_data: *mut c_void,
+                    cb_data: usize,
+                }
+                type SetWindowCompositionAttributeFn =
+                    unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
+                if let Ok(user32) = GetModuleHandleA(PCSTR::from_raw(c"user32.dll".as_ptr().cast()))
+                    && let Some(raw_fn) = GetProcAddress(
+                        user32,
+                        PCSTR::from_raw(c"SetWindowCompositionAttribute".as_ptr().cast()),
+                    )
+                {
+                    let set_wca: SetWindowCompositionAttributeFn = std::mem::transmute(raw_fn);
+                    let mut accent = AccentPolicy {
+                        accent_state: 0,
+                        accent_flags: 0,
+                        gradient_color: 0,
+                        animation_id: 0,
+                    };
+                    let mut data = WindowCompositionAttribData {
+                        attrib: 19, // WCA_ACCENT_POLICY
+                        pv_data: (&mut accent as *mut AccentPolicy).cast(),
+                        cb_data: std::mem::size_of::<AccentPolicy>(),
+                    };
+                    let _ = set_wca(hwnd, &mut data);
+                }
+            }
+
+            let margins = if kind == DwmBackdropKind::None {
+                MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 0,
+                    cyBottomHeight: 0,
+                }
+            } else {
+                MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                }
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+            let dwmsbt: u32 = match kind {
+                DwmBackdropKind::Mica => 2,        // DWMSBT_MAINWINDOW
+                DwmBackdropKind::Acrylic => 3,     // DWMSBT_TRANSIENTWINDOW
+                DwmBackdropKind::MicaAlt => 4,     // DWMSBT_TABBEDWINDOW
+                DwmBackdropKind::Transparent | DwmBackdropKind::None => 1, // DWMSBT_NONE
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&dwmsbt as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            // Strip WS_SYSMENU on frameless windows so Windows 11 DWM never paints ghost
+            // native caption buttons behind our custom translucent titlebar controls.
+            use windows::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GWL_STYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_SYSMENU,
+            };
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let sysmenu = WS_SYSMENU.0 as i32;
+            if (style & sysmenu) != 0 {
+                let _ = SetWindowLongW(hwnd, GWL_STYLE, style & !sysmenu);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            let corner_pref: u32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_pref as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    pub fn set_window_topmost_by_title(title: &str, topmost: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        };
+
+        let Some(hwnd) = find_process_hwnd_by_title(title) else {
+            return;
+        };
+        let insert_after = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
 
     pub fn show_main_window() {
@@ -560,7 +824,7 @@ mod imp {
     pub fn hide_main_window() {
         if let Some(hwnd) = find_main_taskpulse_hwnd() {
             unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
             }
         }
     }
@@ -577,6 +841,18 @@ mod imp {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else {
                     let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+            }
+        }
+    }
+
+    pub fn toggle_maximize_main_window() {
+        if let Some(hwnd) = find_main_taskpulse_hwnd() {
+            unsafe {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
                 }
             }
         }
@@ -610,7 +886,21 @@ mod imp {
         pub fn shutdown(&self) {}
     }
 
+    pub fn is_system_display_off_or_suspended() -> bool {
+        false
+    }
+    pub fn primary_work_area() -> TrayWorkArea {
+        TrayWorkArea {
+            left: 0.0,
+            top: 0.0,
+            right: 1920.0,
+            bottom: 1040.0,
+        }
+    }
+    pub fn sync_window_dwm_backdrop(_title: &str, _dark_mode: bool, _kind: DwmBackdropKind) {}
+    pub fn set_window_topmost_by_title(_title: &str, _topmost: bool) {}
     pub fn show_main_window() {}
     pub fn hide_main_window() {}
     pub fn toggle_main_window(_hide_to_tray: bool) {}
+    pub fn toggle_maximize_main_window() {}
 }

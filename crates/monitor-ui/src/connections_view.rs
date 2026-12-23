@@ -9,18 +9,17 @@ use gpui_kit::*;
 
 use monitor_core::ConnectionProto;
 
-use crate::MonitorView;
 use crate::palette::{UiPalette, tabular_nums};
-
-const COL_PROTO: Pixels = px(74.);
-const COL_LOCAL: Pixels = px(204.);
-const COL_REMOTE: Pixels = px(204.);
-const COL_STATE: Pixels = px(136.);
-const COL_PID: Pixels = px(78.);
+use crate::{ConnectionSortColumn, MonitorView, ResizableCol, render_sortable_col_header};
 
 impl MonitorView {
     pub(crate) fn render_connections(&self, p: UiPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.filtered_connections.len();
+        let w_proto = px(self.col_widths.conn_proto);
+        let w_local = px(self.col_widths.conn_local);
+        let w_remote = px(self.col_widths.conn_remote);
+        let w_state = px(self.col_widths.conn_state);
+        let w_pid = px(self.col_widths.conn_pid);
 
         v_flex()
             .size_full()
@@ -39,18 +38,167 @@ impl MonitorView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_secondary)
-                    .child(div().w(COL_PROTO).flex_shrink_0().child("Proto"))
-                    .child(div().w(COL_LOCAL).flex_shrink_0().child("Dirección local"))
-                    .child(div().w(COL_REMOTE).flex_shrink_0().child("Dirección remota"))
-                    .child(div().w(COL_STATE).flex_shrink_0().child("Estado"))
-                    .child(h_flex().w(COL_PID).flex_shrink_0().justify_end().child("PID"))
+                    .child(
+                        div()
+                            .relative()
+                            .w(w_proto)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                render_sortable_col_header(
+                                    "conn-sort-proto",
+                                    "Proto",
+                                    self.conn_sort_by == ConnectionSortColumn::Protocol,
+                                    self.conn_sort_order,
+                                    false,
+                                    p,
+                                )
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_connection_sort(ConnectionSortColumn::Protocol, cx);
+                                })),
+                            )
+                            .child(self.render_col_resize_handle(
+                                "conn-rsz-proto",
+                                ResizableCol::ConnProto,
+                                false,
+                                p,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(w_local)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                render_sortable_col_header(
+                                    "conn-sort-local",
+                                    "Dirección local",
+                                    self.conn_sort_by == ConnectionSortColumn::LocalAddr,
+                                    self.conn_sort_order,
+                                    false,
+                                    p,
+                                )
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_connection_sort(ConnectionSortColumn::LocalAddr, cx);
+                                })),
+                            )
+                            .child(self.render_col_resize_handle(
+                                "conn-rsz-local",
+                                ResizableCol::ConnLocal,
+                                false,
+                                p,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(w_remote)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                render_sortable_col_header(
+                                    "conn-sort-remote",
+                                    "Dirección remota",
+                                    self.conn_sort_by == ConnectionSortColumn::RemoteAddr,
+                                    self.conn_sort_order,
+                                    false,
+                                    p,
+                                )
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_connection_sort(ConnectionSortColumn::RemoteAddr, cx);
+                                })),
+                            )
+                            .child(self.render_col_resize_handle(
+                                "conn-rsz-remote",
+                                ResizableCol::ConnRemote,
+                                false,
+                                p,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(w_state)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                render_sortable_col_header(
+                                    "conn-sort-state",
+                                    "Estado",
+                                    self.conn_sort_by == ConnectionSortColumn::State,
+                                    self.conn_sort_order,
+                                    false,
+                                    p,
+                                )
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_connection_sort(ConnectionSortColumn::State, cx);
+                                })),
+                            )
+                            .child(self.render_col_resize_handle(
+                                "conn-rsz-state",
+                                ResizableCol::ConnState,
+                                false,
+                                p,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(w_pid)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                render_sortable_col_header(
+                                    "conn-sort-pid",
+                                    "PID",
+                                    self.conn_sort_by == ConnectionSortColumn::Pid,
+                                    self.conn_sort_order,
+                                    true,
+                                    p,
+                                )
+                                .w_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_connection_sort(ConnectionSortColumn::Pid, cx);
+                                })),
+                            )
+                            .child(self.render_col_resize_handle(
+                                "conn-rsz-pid",
+                                ResizableCol::ConnPid,
+                                false,
+                                p,
+                                cx,
+                            )),
+                    )
                     .child(
                         h_flex()
                             .flex_1()
                             .min_w_0()
+                            .h_full()
                             .pl_2()
+                            .items_center()
                             .justify_between()
-                            .child("Proceso")
+                            .child(
+                                render_sortable_col_header(
+                                    "conn-sort-proc",
+                                    "Proceso",
+                                    self.conn_sort_by == ConnectionSortColumn::ProcessName,
+                                    self.conn_sort_order,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_connection_sort(ConnectionSortColumn::ProcessName, cx);
+                                })),
+                            )
                             .child(
                                 div()
                                     .font_weight(FontWeight::NORMAL)
@@ -109,7 +257,7 @@ impl MonitorView {
                             uniform_list(
                                 "connections-list",
                                 count,
-                                cx.processor(|this, range: Range<usize>, _window, _cx| {
+                                cx.processor(move |this, range: Range<usize>, _window, _cx| {
                                     let p = this.palette();
                                     let row_h = if this.settings.compact_density {
                                         px(28.)
@@ -156,7 +304,7 @@ impl MonitorView {
                                                 .text_xs()
                                                 .child(
                                                     h_flex()
-                                                        .w(COL_PROTO)
+                                                        .w(w_proto)
                                                         .flex_shrink_0()
                                                         .items_center()
                                                         .child(
@@ -172,7 +320,7 @@ impl MonitorView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(COL_LOCAL)
+                                                        .w(w_local)
                                                         .flex_shrink_0()
                                                         .font_features(tabular_nums())
                                                         .truncate()
@@ -181,7 +329,7 @@ impl MonitorView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(COL_REMOTE)
+                                                        .w(w_remote)
                                                         .flex_shrink_0()
                                                         .font_features(tabular_nums())
                                                         .text_color(p.text_secondary)
@@ -190,7 +338,7 @@ impl MonitorView {
                                                 )
                                                 .child(
                                                     h_flex()
-                                                        .w(COL_STATE)
+                                                        .w(w_state)
                                                         .flex_shrink_0()
                                                         .gap_1p5()
                                                         .items_center()
@@ -210,7 +358,7 @@ impl MonitorView {
                                                 )
                                                 .child(
                                                     h_flex()
-                                                        .w(COL_PID)
+                                                        .w(w_pid)
                                                         .flex_shrink_0()
                                                         .justify_end()
                                                         .font_features(tabular_nums())
